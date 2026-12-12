@@ -274,7 +274,9 @@ Required when enabled: either `user` or `me = true`, but not both.
 
 The API root needs an explicit host. Omit credentials, query parameters
 and fragments. HTTP is allowed only for local loopback tests. GitHub
-collection refuses off-origin API links and redirects. A request has a
+collection checks the repository and PR number on each API link. Use
+the final API root because provider requests refuse redirects, including
+redirects within the same site. A request has a
 10-second connection timeout and a 30-second total timeout. Each decoded
 JSON page is limited to 64 MiB.
 
@@ -285,6 +287,11 @@ data, so keep the directory out of shared archives.
 
 A complete, empty search probe needs no result page. A short page, repeated
 result, changed count or incomplete response can leave a window partial.
+Shiplog counts each repository and PR number once per search and ignores
+events outside the reporting window. If a merge timestamp is unavailable,
+a creation date in the window can still appear with unknown state and
+partial coverage. A rate limit during detail collection stops the harvest
+so activity can checkpoint instead of marking the window complete.
 Check the coverage receipt before treating a gap as inactivity.
 
 ### GitHub Activity Harvest

@@ -127,19 +127,31 @@ impl CoverageManifest {
     /// before each fetch or subdivision. Keep those probes in the raw receipt
     /// without counting the same rows twice or treating them as lost events.
     pub fn result_slices(&self) -> impl Iterator<Item = &CoverageSlice> {
-        self.slices.iter().enumerate().filter_map(|(i, slice)| {
-            let paired = self
-                .slices
-                .get(i + 1)
-                .is_some_and(|next| slice.probes(next));
-            (!paired).then_some(slice)
-        })
+        self.slices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slice)| (!self.is_paired_probe(i, slice)).then_some(slice))
     }
 
-    /// Actual short or incomplete results, including unpaired probe records.
+    fn is_paired_probe(&self, i: usize, slice: &CoverageSlice) -> bool {
+        self.slices
+            .get(i + 1)
+            .is_some_and(|next| slice.probes(next))
+    }
+
+    /// Include unresolved discrepancies from subdivided probes without
+    /// counting their rows a second time in result totals.
     pub fn incomplete_slices(&self) -> impl Iterator<Item = &CoverageSlice> {
-        self.result_slices().filter(|slice| {
-            slice.incomplete_results.unwrap_or(false) || slice.fetched < slice.total_count
+        self.slices.iter().enumerate().filter_map(|(i, slice)| {
+            let discrepancy = slice.notes.iter().any(|note| {
+                matches!(
+                    note.as_str(),
+                    "partial:subdivision_count_mismatch" | "partial:subdivision_probe_mismatch"
+                )
+            });
+            let short =
+                slice.incomplete_results.unwrap_or(false) || slice.fetched < slice.total_count;
+            (discrepancy || (short && !self.is_paired_probe(i, slice))).then_some(slice)
         })
     }
 }

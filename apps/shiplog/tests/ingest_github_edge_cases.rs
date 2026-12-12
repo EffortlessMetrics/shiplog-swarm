@@ -331,7 +331,8 @@ fn one_day_fixture(
                 "id":n, "number":n,"title":format!("Change {n}"),
                 "repository_url":format!("{}/repos/team/engine",ing.api_base),
                 "html_url":format!("https://ghes.example:8443/team/engine/pull/{n}"),
-                "pull_request":{"url":format!("{}/repos/team/engine/pulls/{n}",ing.api_base)},
+                "pull_request":{"url":format!("{}/repos/team/engine/pulls/{n}",ing.api_base),
+                "merged_at":"2025-06-01T08:00:00Z"},
                 "created_at":"2025-06-01T00:00:00Z",
             })
         })
@@ -403,7 +404,7 @@ fn cache_search(ing: &GithubIngestor, query: &str, items: &[serde_json::Value]) 
         let body = serde_json::json!({
             "total_count":items.len(),
             "incomplete_results":false,
-            "items":items,
+            "items":&items[..items.len().min(size as usize)],
         });
         cache_fixture(ing, &CacheKey::search(query, 1, size), body);
     }
@@ -613,6 +614,8 @@ fn subdividing_cannot_hide_a_complete_parent_count_disagreement() {
         cache_search(&ing, &query, &[]);
     }
     let output = ing.ingest().unwrap();
+    assert_eq!(output.coverage.incomplete_slices().count(), 1);
+    assert_eq!(output.coverage.result_slices().count(), 3);
     assert!(output.events.is_empty());
     assert_eq!(output.coverage.completeness, Completeness::Partial);
     assert!(
@@ -652,4 +655,165 @@ fn mismatched_detail_repository_never_supplies_title_or_public_visibility() {
     );
     assert_eq!(output.events[0].occurred_at.date_naive(), date(2025, 6, 1));
     assert_eq!(output.coverage.completeness, Completeness::Partial);
+}
+
+#[test]
+fn final_page_with_a_repeated_row_does_not_request_a_spurious_third_page() {
+    let mut ing = offline_ingestor(date(2025, 6, 1), date(2025, 6, 2));
+    ing.fetch_details = false;
+    let item = pull_request(&ing);
+    let row = |id| {
+        let mut row = item.clone();
+        row["id"] = serde_json::json!(id);
+        row["number"] = serde_json::json!(id);
+        row["pull_request"]["url"] =
+            serde_json::json!(format!("{}/repos/team/engine/pulls/{id}", ing.api_base));
+        row
+    };
+    for (page, size, first, last) in [(1, 1, 1, 1), (1, 100, 1, 100), (2, 100, 100, 199)] {
+        let items: Vec<_> = (first..=last).map(row).collect();
+        cache_fixture(
+            &ing,
+            &CacheKey::search(PR_QUERY, page, size),
+            serde_json::json!({
+                "total_count":200,"incomplete_results":false,"items":items
+            }),
+        );
+    }
+    let output = ing.ingest().unwrap();
+    assert_eq!(output.events.len(), 199);
+    assert_eq!(output.coverage.completeness, Completeness::Partial);
+    assert_eq!(ing.api_cache_counts().search_page.fresh_hits, 2);
+    assert_eq!(ing.api_cache_counts().search_page.misses, 0);
+}
+
+#[test]
+fn distinct_issue_ids_for_a_single_pull_request_do_not_duplicate_work() {
+    let mut ing = offline_ingestor(date(2025, 6, 1), date(2025, 6, 2));
+    ing.fetch_details = false;
+    let first = pull_request(&ing);
+    let mut second = first.clone();
+    second["id"] = serde_json::json!(20);
+    second["repository_url"] = serde_json::json!(format!("{}/repos/Team/Engine", ing.api_base));
+    cache_search(&ing, PR_QUERY, &[first, second]);
+    let output = ing.ingest().unwrap();
+    assert_eq!(output.events.len(), 1);
+    assert_eq!(output.coverage.completeness, Completeness::Partial);
+}
+
+#[test]
+fn pull_request_origins_repositories_and_numbers_must_agree_before_enrichment() {
+    for suffix in [
+        "/repos/other/project/pulls/1",
+        "/repos/team/engine/pulls/2",
+        "/repos/team/engine/pulls/1?other=value",
+        "/web/preferences",
+    ] {
+        let mut ing =
+            offline_ingestor(date(2025, 6, 1), date(2025, 6, 2)).with_repo_owners(["team"]);
+        ing.api_base = "https://ghes.example:8443/api/v3".into();
+        ing.include_reviews = true;
+        let mut item = pull_request(&ing);
+        item["pull_request"]["url"] = serde_json::json!(format!("{}{suffix}", ing.api_base));
+        for query in [PR_QUERY, REVIEW_QUERY] {
+            cache_search(&ing, query, std::slice::from_ref(&item));
+        }
+        let output = ing.ingest().unwrap();
+        assert!(output.events.is_empty());
+        assert_eq!(output.coverage.completeness, Completeness::Partial);
+        assert_eq!(ing.api_cache_counts().pull_detail.misses, 0);
+        assert_eq!(ing.api_cache_counts().review_page.misses, 0);
+    }
+}
+
+#[test]
+fn selected_pr_dates_respect_the_exclusive_end_even_without_details() {
+    for (mode, field, at) in [
+        ("merged", "merged_at", serde_json::Value::Null),
+        (
+            "merged",
+            "merged_at",
+            serde_json::json!("2025-06-02T00:00:00Z"),
+        ),
+        (
+            "created",
+            "created_at",
+            serde_json::json!("2025-05-31T23:59:59Z"),
+        ),
+    ] {
+        let mut ing = offline_ingestor(date(2025, 6, 1), date(2025, 6, 2));
+        ing.fetch_details = false;
+        ing.mode = mode.into();
+        let mut item = pull_request(&ing);
+        let query = if mode == "merged" {
+            item["pull_request"][field] = at;
+            PR_QUERY
+        } else {
+            item[field] = at;
+            "is:pr author:user created:2025-06-01..2025-06-01"
+        };
+        cache_search(&ing, query, &[item]);
+        let output = ing.ingest().unwrap();
+        assert!(output.events.is_empty());
+        assert_eq!(output.coverage.completeness, Completeness::Partial);
+    }
+}
+
+#[test]
+fn missing_review_dates_are_only_expected_for_pending_reviews() {
+    for (state, expected) in [
+        ("PENDING", Completeness::Complete),
+        ("APPROVED", Completeness::Partial),
+        ("COMMENTED", Completeness::Partial),
+    ] {
+        let mut entry = review(3);
+        entry["state"] = serde_json::json!(state);
+        entry["submitted_at"] = serde_json::Value::Null;
+        let output = review_history(vec![vec![entry]]);
+        assert!(output.events.is_empty());
+        assert_eq!(output.coverage.completeness, expected);
+    }
+}
+
+#[test]
+fn contradictory_probe_cannot_be_hidden_by_empty_subdivisions() {
+    let ing = offline_ingestor(date(2025, 6, 1), date(2025, 6, 15));
+    let query = "is:pr is:merged author:user merged:2025-06-01..2025-06-14";
+    cache_fixture(
+        &ing,
+        &CacheKey::search(query, 1, 1),
+        serde_json::json!({
+            "total_count":0,"incomplete_results":false,"items":[pull_request(&ing)],
+        }),
+    );
+    for week in shiplog::coverage::week_windows(ing.since, ing.until) {
+        let sub = format!(
+            "is:pr is:merged author:user merged:{}..{}",
+            week.since,
+            week.until.pred_opt().unwrap()
+        );
+        cache_search(&ing, &sub, &[]);
+    }
+    let output = ing.ingest().unwrap();
+    assert_eq!(output.coverage.completeness, Completeness::Partial);
+    assert_eq!(output.coverage.incomplete_slices().count(), 1);
+    assert_eq!(output.coverage.result_slices().count(), 3);
+}
+
+#[test]
+fn enterprise_prefix_and_case_variants_preserve_the_same_pr_identity() {
+    let mut ing = offline_ingestor(date(2025, 6, 1), date(2025, 6, 2));
+    ing.api_base = "https://ghes.example:8443/repos/custom/api/v3/".into();
+    ing.fetch_details = false;
+    let mut item = pull_request(&ing);
+    item["repository_url"] =
+        serde_json::json!("https://ghes.example:8443/repos/custom/api/v3/repos/Team/Engine");
+    item["pull_request"]["url"] = serde_json::json!(
+        "https://ghes.example:8443/repos/custom/api/v3/repos/team/engine/pulls/1"
+    );
+    cache_search(&ing, PR_QUERY, &[item]);
+    let output = ing.ingest().unwrap();
+    assert_eq!(output.coverage.completeness, Completeness::Complete);
+    assert_eq!(output.events.len(), 1);
+    assert_eq!(output.events[0].repo.full_name, "Team/Engine");
 }

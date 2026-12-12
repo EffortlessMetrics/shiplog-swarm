@@ -5,7 +5,7 @@
 
 use super::http::build_url_with_params;
 use crate::cache::{ApiCache, CacheKey, CacheLookup};
-use crate::coverage::{day_windows, month_windows, week_windows, window_len_days};
+mod search;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use reqwest::blocking::Client;
@@ -238,17 +238,6 @@ impl GithubOwnerFilterStats {
             format!("owner_filter:dropped={}", owner_counts_label(&self.dropped)),
         ]
     }
-}
-
-/// Keep each search independent. A PR can legitimately appear in both
-/// authored and reviewed results, but a moving updated_at boundary must
-/// never cause two fetches of the same review history within one search.
-#[derive(Default)]
-struct SearchResults {
-    seen: BTreeSet<u64>,
-    items: Vec<SearchIssueItem>,
-    slices: Vec<CoverageSlice>,
-    partial: bool,
 }
 
 #[derive(Debug)]
@@ -582,7 +571,10 @@ impl GithubIngestor {
 
     fn record_rate_limit_headers(&self, bucket: GithubApiBucket, headers: &HeaderMap, status: u16) {
         let observed_at = Utc::now().to_rfc3339();
+        // The activity ledger is shareable. Never copy arbitrary response
+        // metadata into its snapshot or secondary-limit fields.
         let resource = header_str(headers, "x-ratelimit-resource")
+            .filter(|name| matches!(name.as_str(), "core" | "search"))
             .unwrap_or_else(|| bucket.label().to_string());
         if let (Some(limit), Some(remaining)) = (
             header_u64(headers, "x-ratelimit-limit"),
@@ -690,8 +682,15 @@ impl Ingestor for GithubIngestor {
                 .push("GitHub authored search returned incomplete or inconsistent results.".into());
         }
 
-        let pr_events = self.items_to_pr_events(&client, prs.items)?;
-        if pr_events.partial {
+        let mut pr_events = self.items_to_pr_events(&client, prs.items)?;
+        // Search is an external hint, not a guarantee that a changing or
+        // partially cached result belongs to this half-open reporting window.
+        let before = pr_events.events.len();
+        pr_events.events.retain(|event| {
+            let date = event.occurred_at.date_naive();
+            self.since <= date && date < self.until
+        });
+        if pr_events.partial || pr_events.events.len() != before {
             completeness = Completeness::Partial;
             warnings.push("Some GitHub pull requests or their details were incomplete.".into());
         }
@@ -821,214 +820,6 @@ impl GithubIngestor {
         format!("is:pr reviewed-by:{} updated:{}..{}", self.user, start, end)
     }
 
-    /// Collect search items for a date range, adaptively slicing to avoid the 1000-result cap.
-    ///
-    /// Returns:
-    /// - items
-    /// - coverage slices
-    /// - whether coverage is partial
-    #[mutants::skip]
-    fn collect_search_items<F>(
-        &self,
-        client: &Client,
-        make_query: F,
-        label: &str,
-    ) -> Result<SearchResults>
-    where
-        F: Fn(&TimeWindow) -> String,
-    {
-        let mut results = SearchResults::default();
-        for window in month_windows(self.since, self.until) {
-            self.collect_window(
-                client,
-                &make_query,
-                &window,
-                Granularity::Month,
-                label,
-                &mut results,
-            )?;
-        }
-        Ok(results)
-    }
-
-    #[mutants::skip]
-    fn collect_window<F>(
-        &self,
-        client: &Client,
-        make_query: &F,
-        window: &TimeWindow,
-        gran: Granularity,
-        label: &str,
-        results: &mut SearchResults,
-    ) -> Result<()>
-    where
-        F: Fn(&TimeWindow) -> String,
-    {
-        let query = make_query(window);
-        let (meta_total, meta_incomplete) = self.search_meta(client, &query)?;
-        let probe = results.slices.len();
-        results.slices.push(CoverageSlice {
-            window: window.clone(),
-            query: query.clone(),
-            total_count: meta_total,
-            fetched: 0,
-            incomplete_results: Some(meta_incomplete),
-            notes: vec![format!("probe:{label}")],
-        });
-
-        // Decide if we need to subdivide
-        let need_subdivide = meta_total > 1000 || meta_incomplete;
-        let can_subdivide = gran != Granularity::Day && window_len_days(window) > 1;
-
-        if need_subdivide && can_subdivide {
-            results.slices[probe].notes.push(format!(
-                "subdivide:{}",
-                if meta_total > 1000 {
-                    "cap"
-                } else {
-                    "incomplete"
-                }
-            ));
-
-            let before = results.items.len();
-
-            let subs = match gran {
-                Granularity::Month => week_windows(window.since, window.until),
-                Granularity::Week => day_windows(window.since, window.until),
-                Granularity::Day => vec![],
-            };
-
-            for sub in subs {
-                self.collect_window(client, make_query, &sub, gran.next(), label, results)?;
-            }
-            // The parent's count can expose holes even if every child
-            // independently appears complete. An incomplete probe alone
-            // makes no reliable claim about the combined total.
-            if !meta_incomplete && (results.items.len() - before) as u64 != meta_total {
-                results.partial = true;
-                results.slices[probe]
-                    .notes
-                    .push("partial:subdivision_count_mismatch".into());
-            }
-            return Ok(());
-        }
-
-        // Day-level overflow: can't subdivide further. We'll still fetch up to the API cap.
-        let mut partial = false;
-        if meta_total > 1000 || meta_incomplete {
-            partial = true;
-            results.slices[probe]
-                .notes
-                .push("partial:unresolvable_at_this_granularity".to_string());
-        }
-
-        // A complete zero-result probe already represents the entire window.
-        // Keep the coverage slice pair without spending another search request.
-        // An incomplete probe can still conceal results, even on a single day.
-        let empty = meta_total == 0 && !meta_incomplete;
-        let page = if empty {
-            SearchResponse {
-                total_count: 0,
-                incomplete_results: false,
-                items: Vec::new(),
-            }
-        } else {
-            self.fetch_all_search_items(client, &query, meta_total, &mut results.seen)?
-        };
-        let fetched = page.items.len() as u64;
-        partial |= page.incomplete_results || fetched != page.total_count;
-
-        // Record a fetch slice (separate from the probe for clarity)
-        results.slices.push(CoverageSlice {
-            window: window.clone(),
-            query: query.clone(),
-            total_count: page.total_count,
-            fetched,
-            incomplete_results: Some(partial),
-            notes: if empty {
-                vec![format!("fetch:{label}"), "empty:complete_probe".to_string()]
-            } else {
-                vec![format!("fetch:{label}")]
-            },
-        });
-
-        results.items.extend(page.items);
-        results.partial |= partial;
-        Ok(())
-    }
-
-    #[mutants::skip]
-    fn search_meta(&self, client: &Client, q: &str) -> Result<(u64, bool)> {
-        let url = self.api_url("/search/issues");
-        let page = 1;
-        let per_page = 1;
-        let cache_key = CacheKey::search(q, page, per_page);
-        let resp: SearchResponse<SearchIssueItem> = self.get_json_cached(
-            client,
-            &url,
-            &[
-                ("q", q.to_string()),
-                ("per_page", per_page.to_string()),
-                ("page", page.to_string()),
-            ],
-            &cache_key,
-            GithubApiBucket::Search,
-            GithubApiCachePhase::SearchProbe,
-        )?;
-        // Never accept a "complete empty" probe that actually contains rows.
-        let inconsistent = resp.items.len() as u64 > resp.total_count;
-        Ok((resp.total_count, resp.incomplete_results || inconsistent))
-    }
-
-    #[mutants::skip]
-    fn fetch_all_search_items(
-        &self,
-        client: &Client,
-        q: &str,
-        expected: u64,
-        seen: &mut BTreeSet<u64>,
-    ) -> Result<SearchResponse<SearchIssueItem>> {
-        let url = self.api_url("/search/issues");
-        let mut result = SearchResponse {
-            total_count: expected,
-            incomplete_results: false,
-            items: Vec::new(),
-        };
-        let per_page = 100;
-        let max_pages = 10; // 1000 cap
-        for page in 1..=max_pages {
-            let cache_key = CacheKey::search(q, page, per_page as u32);
-            let resp: SearchResponse<SearchIssueItem> = self.get_json_cached(
-                client,
-                &url,
-                &[
-                    ("q", q.to_string()),
-                    ("per_page", per_page.to_string()),
-                    ("page", page.to_string()),
-                ],
-                &cache_key,
-                GithubApiBucket::Search,
-                GithubApiCachePhase::SearchPage,
-            )?;
-            // A query may change between its probe and subsequent pages.
-            // Preserve the largest observed total and report any uncertainty.
-            result.incomplete_results |= resp.incomplete_results || resp.total_count != expected;
-            result.total_count = result.total_count.max(resp.total_count);
-            let items_len = resp.items.len();
-            for item in resp.items {
-                if seen.insert(item.id) {
-                    result.items.push(item);
-                } else {
-                    result.incomplete_results = true;
-                }
-            }
-            if result.items.len() as u64 >= resp.total_count.min(1000) || items_len < per_page {
-                break;
-            }
-        }
-        Ok(result)
-    }
-
     #[mutants::skip]
     fn items_to_pr_events(
         &self,
@@ -1071,7 +862,12 @@ impl GithubIngestor {
                         partial = true;
                         None
                     }
-                    Err(err) if is_github_budget_exhausted(&err) => return Err(err),
+                    Err(err)
+                        if is_github_budget_exhausted(&err)
+                            || err.is::<super::http::ProviderStop>() =>
+                    {
+                        return Err(err);
+                    }
                     Err(_) => {
                         partial = true;
                         None
@@ -1117,7 +913,12 @@ impl GithubIngestor {
 
             let occurred_at = match self.mode.as_str() {
                 "created" => created_at,
-                _ => merged_at.unwrap_or(created_at),
+                _ => {
+                    // Older Enterprise versions may omit merged_at. Only
+                    // retain in-window creation evidence, explicitly partial.
+                    partial |= merged_at.is_none();
+                    merged_at.unwrap_or(created_at)
+                }
             };
 
             let state = if merged_at.is_some() {
@@ -1208,12 +1009,19 @@ impl GithubIngestor {
                     partial = true;
                     continue;
                 };
+                if author.login.trim().is_empty() {
+                    partial = true;
+                    continue;
+                }
                 if !author.login.eq_ignore_ascii_case(&self.user) {
                     continue;
                 }
                 let submitted = match r.submitted_at {
                     Some(s) => s,
-                    None => continue,
+                    None => {
+                        partial |= !r.state.eq_ignore_ascii_case("pending");
+                        continue;
+                    }
                 };
                 let submitted_date = submitted.date_naive();
                 if submitted_date < self.since || submitted_date >= self.until {
@@ -1309,8 +1117,9 @@ impl GithubIngestor {
 
             let n = page_reviews.len();
             let before = out.len();
-            for review in page_reviews {
-                if seen.insert(review.id) {
+            partial |= n > per_page;
+            for review in page_reviews.into_iter().take(per_page) {
+                if review.id != 0 && seen.insert(review.id) {
                     out.push(review);
                 } else {
                     partial = true;
@@ -1438,21 +1247,17 @@ fn github_freshness_status(
 }
 
 fn repo_from_repo_url(repo_api_url: &str, html_base: &str) -> Option<(String, String)> {
-    if let Ok(url) = Url::parse(repo_api_url)
-        && let Some(path) = url
-            .path()
-            .strip_prefix("/repos/")
-            .or_else(|| url.path().strip_prefix("/api/v3/repos/"))
-        && let Some((owner, rest)) = path.split_once('/')
-        && let Some(repo) = rest.split('/').next()
-        && !owner.is_empty()
-        && !repo.is_empty()
-    {
-        let full = format!("{owner}/{repo}");
-        let html = format!("{}/{full}", html_base.trim_end_matches('/'));
-        return Some((full, html));
+    // Search validated the API prefix and resource. Read the last two
+    // segments so a reverse proxy path containing "repos" cannot set the owner.
+    let url = Url::parse(repo_api_url).ok()?;
+    let (parent, repo) = url.path().rsplit_once('/')?;
+    let (prefix, owner) = parent.rsplit_once('/')?;
+    if !prefix.ends_with("/repos") || repo.is_empty() || owner.is_empty() {
+        return None;
     }
-    None
+    let full = format!("{owner}/{repo}");
+    let html = format!("{}/{full}", html_base.trim_end_matches('/'));
+    Some((full, html))
 }
 
 fn is_github_budget_exhausted(err: &anyhow::Error) -> bool {
@@ -2943,17 +2748,13 @@ mod tests {
     }
 
     #[test]
-    fn repo_from_repo_url_extra_path_segments() {
-        // URL with more path segments after owner/repo (e.g. /repos/owner/repo/pulls)
-        assert_eq!(
+    fn repo_from_repo_url_rejects_a_collection_instead_of_a_repo() {
+        assert!(
             repo_from_repo_url(
                 "https://api.github.com/repos/org/project/pulls",
                 "https://github.com",
-            ),
-            Some((
-                "org/project".into(),
-                "https://github.com/org/project".into()
-            ))
+            )
+            .is_none()
         );
     }
 

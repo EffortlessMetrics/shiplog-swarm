@@ -12,22 +12,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Build the client used by both identity lookup and evidence collection.
 pub fn provider_client() -> Result<Client> {
-    // A redirect to a different origin could disclose a provider-specific
-    // credential header (e.g. PRIVATE-TOKEN). Keep the standard redirect cap.
-    let redirects = Policy::custom(|attempt| {
-        if attempt.previous().first().is_some_and(|initial| {
-            initial.origin() == attempt.url().origin() && !has_user_info(attempt.url())
-        }) {
-            Policy::default().redirect(attempt)
-        } else {
-            attempt.stop()
-        }
-    });
+    // Each authenticated request must be scoped and budgeted by its
+    // adapter. Following even a same-origin redirect bypasses both checks.
     Client::builder()
         .user_agent(concat!("shiplog/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(REQUEST_TIMEOUT)
-        .redirect(redirects)
+        .redirect(Policy::none())
         .build()
         .context("build provider HTTP client")
 }
@@ -61,6 +52,23 @@ fn send_with_timeout(
     })
 }
 
+/// Errors that must interrupt even optional detail enrichment. Use a typed
+/// signal so callers never have to parse a user-facing diagnostic.
+#[derive(Debug)]
+pub(super) struct ProviderStop {
+    provider: &'static str,
+    reason: &'static str,
+    status: reqwest::StatusCode,
+}
+
+impl std::fmt::Display for ProviderStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} ({})", self.provider, self.reason, self.status)
+    }
+}
+
+impl std::error::Error for ProviderStop {}
+
 /// Provider and proxy error bodies may echo credentials. Use only the
 /// status and the presence of documented rate-limit signals.
 pub fn check_status(response: &Response, provider: &'static str) -> Result<()> {
@@ -75,13 +83,25 @@ pub fn check_status(response: &Response, provider: &'static str) -> Result<()> {
                 || headers
                     .get("x-ratelimit-remaining")
                     .is_some_and(|n| n == "0")));
-    if limited {
-        anyhow::bail!("{provider} API rate limit exceeded ({status})");
+    let reason = if limited {
+        "API rate limit exceeded"
+    } else if status.as_u16() == 401 {
+        "authentication failed"
+    } else if status.as_u16() == 403 {
+        "access forbidden"
+    } else if status.is_redirection() {
+        "API redirect refused"
+    } else if status.is_server_error() && headers.contains_key("retry-after") {
+        "API temporarily unavailable"
+    } else {
+        anyhow::bail!("{provider} API error {status}")
+    };
+    Err(ProviderStop {
+        provider,
+        reason,
+        status,
     }
-    if status.as_u16() == 401 {
-        anyhow::bail!("{provider} authentication failed ({status})");
-    }
-    anyhow::bail!("{provider} API error {status}")
+    .into())
 }
 
 // Bound each decoded JSON page independently, including chunked bodies.

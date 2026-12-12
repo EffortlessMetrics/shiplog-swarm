@@ -82,29 +82,111 @@ fn read_request(stream: &mut TcpStream) -> Result<String> {
 }
 
 #[test]
-fn follows_local_redirects_and_stops_before_changing_origin() -> Result<()> {
-    let redirect = |location: &str| {
-        format!(
+fn redirects_cannot_spend_another_request_or_leave_the_api_root() -> Result<()> {
+    use crate::ingest::github::{GithubApiBudget, GithubIngestor};
+    use crate::ports::Ingestor;
+    for location in [
+        "/api/v3/other",
+        "/web/preferences",
+        "http://127.0.0.1:0/other",
+    ] {
+        let server = Server::new([format!(
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-    };
-    let server = Server::new([
-        redirect("/same-origin"),
-        redirect("http://127.0.0.1:0/elsewhere"),
-    ])?;
-    let response = provider_client()?
-        .get(&server.base)
-        .header("PRIVATE-TOKEN", "fixture")
-        .send()?;
-    assert_eq!(response.status(), 302);
-    assert_eq!(response.url().path(), "/same-origin");
-    let requests = server.requests()?;
-    assert_eq!(requests.len(), 2);
-    assert!(
-        requests
-            .iter()
-            .all(|r| r.to_lowercase().contains("private-token: fixture"))
-    );
+        )])?;
+        let mut github =
+            GithubIngestor::new("me".into(), "2025-06-01".parse()?, "2025-06-02".parse()?)
+                .with_api_budget(GithubApiBudget {
+                    max_search_requests: Some(1),
+                    max_core_requests: Some(0),
+                });
+        github.api_base = format!("{}/api/v3", server.base);
+        github.token = Some("fixture".into());
+        let error = github
+            .ingest()
+            .expect_err("redirect must stop before a second request");
+        assert!(format!("{error:#}").contains("302"), "{error:#}");
+        assert_eq!(github.api_request_counts().search, 1);
+        assert_eq!(server.requests()?.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn details_stop_on_rate_limits_and_sanitize_headers_but_allow_missing_prs() -> Result<()> {
+    use crate::cache::CacheKey;
+    use crate::ingest::github::{GithubApiBudget, GithubIngestor};
+    use crate::ports::Ingestor;
+    use crate::schema::coverage::Completeness;
+    for (status, signal) in [
+        ("429 Too Many Requests", "Retry-After: 60\r\n"),
+        ("403 Forbidden", "Retry-After: 60\r\n"),
+        ("403 Forbidden", "X-RateLimit-Remaining: 0\r\n"),
+        ("404 Not Found", ""),
+    ] {
+        let missing = status.starts_with("404");
+        let headers =
+            format!("X-RateLimit-Resource: private-marker\r\nX-RateLimit-Limit: 1000\r\n{signal}");
+        let server = Server::new([response(
+            status,
+            &headers,
+            serde_json::json!({"error":"private-marker"}),
+        )])?;
+        let mut github =
+            GithubIngestor::new("me".into(), "2025-06-01".parse()?, "2025-06-02".parse()?)
+                .with_in_memory_cache()?
+                .with_api_budget(GithubApiBudget {
+                    max_search_requests: Some(0),
+                    max_core_requests: Some(1),
+                });
+        github.api_base = server.base.clone();
+        let count = if missing { 1 } else { 2 };
+        let query = "is:pr is:merged author:me merged:2025-06-01..2025-06-01";
+        for size in [1, 100] {
+            let rows: Vec<_> = (1..=count.min(size))
+                .map(|id| {
+                    serde_json::json!({
+                        "id":id, "number":id, "title":"example",
+                        "html_url":format!("{}/team/repo/pull/{id}",server.base),
+                        "repository_url":format!("{}/repos/team/repo",server.base),
+                        "pull_request":{"url":format!("{}/repos/team/repo/pulls/{id}",server.base),
+                        "merged_at":"2025-06-01T05:00:00Z"},
+                        "created_at":"2025-05-01T12:00:00Z"
+                    })
+                })
+                .collect();
+            let key = CacheKey::for_api(&server.base, None, &CacheKey::search(query, 1, size));
+            github
+                .cache
+                .as_ref()
+                .context("missing fixture cache")?
+                .set(
+                    &key,
+                    &serde_json::json!({
+                        "total_count":count,"incomplete_results":false,"items":rows
+                    }),
+                )?;
+        }
+        let result = github.ingest();
+        if missing {
+            let output = result?;
+            assert_eq!(output.events.len(), 1);
+            assert_eq!(output.coverage.completeness, Completeness::Partial);
+        } else {
+            let err = result.expect_err("stop on the first provider limit");
+            assert!(format!("{err:#}").contains("rate limit"), "{err:#}");
+            assert!(!format!("{err:#}").contains("private-marker"));
+            let events = github.secondary_limit_events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].resource, "core");
+            if signal.contains("Remaining") {
+                let snapshots = github.rate_limit_snapshots();
+                assert_eq!(snapshots.len(), 1);
+                assert_eq!(snapshots[0].resource, "core");
+            }
+        }
+        assert_eq!(github.api_request_counts().core, 1);
+        assert_eq!(server.requests()?.len(), 1);
+    }
     Ok(())
 }
 
