@@ -4,8 +4,10 @@ use anyhow::Context;
 use assert_cmd::Command;
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
 use predicates::prelude::*;
+use sha2::{Digest, Sha256};
 use shiplog::cache::ApiCache;
 use shiplog::ids::{EventId, RunId, WorkstreamId};
+use shiplog::schema::bundle::BundleManifest;
 use shiplog::schema::coverage::{Completeness, CoverageManifest, CoverageSlice, TimeWindow};
 use shiplog::schema::event::{
     Actor, EventEnvelope, EventKind, EventPayload, Link, ManualDate, ManualEvent, ManualEventType,
@@ -204,6 +206,21 @@ fn assert_packet_quality_report_matches_packet(report_json: &serde_json::Value, 
     }
 }
 
+fn assert_intake_packet_checksum(run_dir: &Path) {
+    let packet = std::fs::read(run_dir.join("packet.md")).unwrap();
+    assert!(packet.starts_with(b"# Packet Readiness"));
+    let manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(run_dir.join("bundle.manifest.json")).unwrap())
+            .unwrap();
+    let entry = manifest
+        .files
+        .iter()
+        .find(|file| file.path == "packet.md")
+        .expect("internal bundle should include packet.md");
+    assert_eq!(entry.bytes, packet.len() as u64);
+    assert_eq!(entry.sha256, hex::encode(Sha256::digest(&packet)));
+}
+
 fn assert_intake_artifacts(run_dir: &Path) {
     for artifact in [
         "packet.md",
@@ -219,6 +236,7 @@ fn assert_intake_artifacts(run_dir: &Path) {
             "golden intake run should write {artifact}"
         );
     }
+    assert_intake_packet_checksum(run_dir);
 }
 
 fn assert_intake_report_schema_contract(report_json: &serde_json::Value) {
@@ -3210,10 +3228,14 @@ fn update_rebuilds_packet_and_compares_against_prior_run() -> CliTestResult {
     assert!(stdout.contains("Update comparison:"));
     assert!(stdout.contains("Packet quality diff:"));
     assert!(stdout.contains("Next:"));
+    let runs = all_run_dirs(&out);
     assert!(
-        all_run_dirs(&out).len() >= 2,
+        runs.len() >= 2,
         "update should create a new run alongside the prior packet"
     );
+    for run_dir in runs {
+        assert_intake_packet_checksum(&run_dir);
+    }
     assert_ne!(before_update, file_tree_manifest(tmp.path()));
     Ok(())
 }
@@ -18155,6 +18177,122 @@ fn share_public_with_explicit_key_can_write_zip() {
             .as_str()
             .is_some_and(|value| value.len() == 64)
     );
+}
+
+#[test]
+fn share_manager_then_public_preserves_internal_packet_and_both_manifests() -> CliTestResult {
+    let tmp = TempDir::new()?;
+    let out = tmp.path().join("out");
+    for file in ["ledger.events.jsonl", "coverage.manifest.json"] {
+        std::fs::copy(fixture_dir().join(file), tmp.path().join(file))?;
+    }
+    run_guided_setup_intake_2025_with_sources(tmp.path(), &out, &["json"]);
+    let run_dir = first_run_dir(&out);
+    let internal_path = run_dir.join("packet.md");
+    let internal = std::fs::read_to_string(&internal_path)?;
+    assert!(internal.starts_with("# Packet Readiness"));
+
+    let share = |profile: &str| {
+        shiplog_cmd()
+            .current_dir(tmp.path())
+            .env("SHIPLOG_REDACT_KEY", "stable-test-key")
+            .args(["share", profile, "--latest", "--zip"])
+            .assert()
+            .success();
+    };
+    share("manager");
+    assert_eq!(std::fs::read_to_string(&internal_path)?, internal);
+    let manager_path = run_dir.join("profiles/manager/packet.md");
+    let manager = std::fs::read_to_string(&manager_path)?;
+    assert_packet_uses_summary_appendix(&manager);
+
+    share("public");
+    let public = std::fs::read_to_string(run_dir.join("profiles/public/packet.md"))?;
+    assert!(!public.contains("## Appendix:"));
+    assert_eq!(std::fs::read_to_string(&manager_path)?, manager);
+    assert_eq!(std::fs::read_to_string(&internal_path)?, internal);
+
+    for profile in ["manager", "public"] {
+        shiplog_cmd()
+            .current_dir(tmp.path())
+            .args([
+                "share",
+                "verify",
+                "manifest",
+                "--profile",
+                profile,
+                "--latest",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Packet checksum matches"))
+            .stdout(predicate::str::contains("Zip checksum matches"));
+    }
+    Ok(())
+}
+
+#[test]
+fn share_zip_accepts_equivalent_timestamps_and_omitted_optional_fields() -> CliTestResult {
+    let tmp = TempDir::new()?;
+    let run = collect_json_into(tmp.path());
+    let path = run.join("coverage.manifest.json");
+    let mut coverage: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    coverage["generated_at"] = "2026-01-01T00:00:00+00:00".into();
+    coverage["slices"][0]
+        .as_object_mut()
+        .context("fixture coverage slice")?
+        .remove("incomplete_results");
+    let original = serde_json::to_vec(&coverage)?;
+    std::fs::write(&path, &original)?;
+
+    shiplog_cmd()
+        .current_dir(tmp.path())
+        .env("SHIPLOG_REDACT_KEY", "stable-test-key")
+        .args([
+            "share",
+            "manager",
+            "--out",
+            ".",
+            "--run",
+            "run_fixture",
+            "--zip",
+        ])
+        .assert()
+        .success();
+    assert!(tmp.path().join("run_fixture.manager.zip").is_file());
+    assert_eq!(std::fs::read(path)?, original);
+    Ok(())
+}
+
+#[test]
+fn share_zip_does_not_export_unrecognized_coverage_fields() -> CliTestResult {
+    let tmp = TempDir::new()?;
+    let run = collect_json_into(tmp.path());
+    let path = run.join("coverage.manifest.json");
+    let mut coverage: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    coverage["slices"][0]["private_note"] = "internal only".into();
+    std::fs::write(path, serde_json::to_vec(&coverage)?)?;
+    let before = file_tree_manifest(tmp.path());
+
+    shiplog_cmd()
+        .current_dir(tmp.path())
+        .env("SHIPLOG_REDACT_KEY", "stable-test-key")
+        .args([
+            "share",
+            "public",
+            "--out",
+            ".",
+            "--run",
+            "run_fixture",
+            "--zip",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "coverage.manifest.json contains unrecognized fields",
+        ));
+    assert_eq!(before, file_tree_manifest(tmp.path()));
+    Ok(())
 }
 
 #[test]
