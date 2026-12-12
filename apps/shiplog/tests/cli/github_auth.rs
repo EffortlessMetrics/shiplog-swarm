@@ -124,3 +124,54 @@ fn ambiguous_authorities_never_select_credentials_or_invoke_gh() -> CliTestResul
     }
     Ok(())
 }
+
+fn assert_invalid_status(status: &str) -> CliTestResult {
+    let dir = TempDir::new()?;
+    let stub = dir.path().join("gh");
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+case "$*" in
+  'auth status --json hosts') printf '%s' "$STATUS_FIXTURE" ;;
+  *) printf called > token-called; printf 'fixture-token' ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700))?;
+    shiplog_cmd()
+        .current_dir(dir.path())
+        .env("PATH", dir.path())
+        .env("STATUS_FIXTURE", status)
+        .args(["auth", "github", "status", "--json"])
+        .assert()
+        .failure()
+        .stdout(
+            predicate::str::contains("gh_malformed_output")
+                .and(predicate::str::contains("private-output").not()),
+        )
+        .stderr(predicate::str::contains("private-output").not());
+    assert!(!dir.path().join("token-called").exists());
+    Ok(())
+}
+
+#[test]
+fn positional_account_never_discloses_a_login_or_requests_a_token() -> CliTestResult {
+    assert_invalid_status(r#"{"hosts":{"github.com":[["private-output",null,true,"success"]]}}"#)
+}
+
+#[test]
+fn positional_status_envelope_never_requests_a_token() -> CliTestResult {
+    assert_invalid_status(r#"[{"github.com":[{"active":true,"login":"private-output"}]}]"#)
+}
+
+#[test]
+fn empty_legacy_record_is_not_an_authenticated_host() -> CliTestResult {
+    for entry in [
+        r#"{}"#,
+        r#"{"unexpected":"private-output"}"#,
+        r#"{"login":null}"#,
+    ] {
+        assert_invalid_status(&format!(r#"{{"hosts":{{"github.com":[{entry}]}}}}"#))?;
+    }
+    Ok(())
+}

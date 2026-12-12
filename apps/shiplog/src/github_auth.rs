@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::Duration;
 
 mod command;
+mod status;
 
 const GH_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const STATUS_LIMIT: usize = 1024 * 1024;
@@ -247,102 +248,6 @@ fn is_local_test_host(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-#[derive(Debug, Deserialize)]
-struct GhAuthStatus {
-    #[serde(deserialize_with = "host_entries")]
-    hosts: HostEntries,
-}
-
-type HostEntries = Vec<(String, Vec<GhHost>)>;
-
-// A map would silently keep only the last JSON member for a repeated
-// hostname. Preserve every entry for the case-insensitive ambiguity check.
-fn host_entries<'de, D: serde::Deserializer<'de>>(input: D) -> Result<HostEntries, D::Error> {
-    struct Hosts;
-
-    impl<'de> serde::de::Visitor<'de> for Hosts {
-        type Value = HostEntries;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("accounts grouped by hostname")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut hosts = Vec::new();
-            while let Some(entry) = map.next_entry()? {
-                hosts.push(entry);
-            }
-            Ok(hosts)
-        }
-    }
-
-    input.deserialize_map(Hosts)
-}
-
-#[derive(Debug, Deserialize)]
-struct GhHost {
-    user: Option<String>,
-    login: Option<String>,
-    active: Option<bool>,
-    state: Option<String>,
-}
-
-impl GhAuthStatus {
-    fn account(&self, host: &str) -> Result<Option<String>, GithubAuthReason> {
-        if self.hosts.is_empty() {
-            return Err(GithubAuthReason::GhLoggedOut);
-        }
-        let mut matching = self
-            .hosts
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(host));
-        let (_, entries) = matching.next().ok_or(GithubAuthReason::GhHostAmbiguous)?;
-        if matching.next().is_some() {
-            return Err(GithubAuthReason::GhHostAmbiguous);
-        }
-        // New gh versions expose the active account. Older versions may
-        // report just a single login. Never attribute a token to the first
-        // account in an ambiguous list.
-        let mut active = entries.iter().filter(|entry| entry.active == Some(true));
-        let entry = match active.next() {
-            Some(entry) if active.next().is_none() => entry,
-            Some(_) => return Err(GithubAuthReason::GhMalformedOutput),
-            None => match entries.as_slice() {
-                [entry] if entry.active.is_none() => entry,
-                _ if entries.iter().any(|entry| entry.active.is_none()) => {
-                    return Err(GithubAuthReason::GhMalformedOutput);
-                }
-                _ => return Err(GithubAuthReason::GhLoggedOut),
-            },
-        };
-        if entry
-            .state
-            .as_deref()
-            .is_some_and(|state| !state.eq_ignore_ascii_case("success"))
-        {
-            return Err(GithubAuthReason::GhLoggedOut);
-        }
-        if let (Some(user), Some(login)) = (&entry.user, &entry.login)
-            && !user.eq_ignore_ascii_case(login)
-        {
-            return Err(GithubAuthReason::GhMalformedOutput);
-        }
-        let account = entry.user.as_ref().or(entry.login.as_ref());
-        if account.is_some_and(|name| {
-            name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'[' | b']'))
-        }) {
-            return Err(GithubAuthReason::GhMalformedOutput);
-        }
-        Ok(account.cloned())
-    }
-}
-
 fn parse_token(bytes: &[u8]) -> Result<String, GithubAuthReason> {
     let value = std::str::from_utf8(bytes)
         .map_err(|_| GithubAuthReason::GhMalformedOutput)?
@@ -388,16 +293,7 @@ fn resolve_from_gh(host: String) -> GithubAuthResolution {
         Err(reason) => return GithubAuthResolution::Unavailable(metadata(None, Some(reason))),
     };
 
-    let status = match serde_json::from_slice::<GhAuthStatus>(&status_output.stdout) {
-        Ok(status) => status,
-        Err(_) => {
-            return GithubAuthResolution::Unavailable(metadata(
-                None,
-                Some(GithubAuthReason::GhMalformedOutput),
-            ));
-        }
-    };
-    let account = match status.account(&host) {
+    let account = match status::account_for_host(&status_output.stdout, &host) {
         Ok(account) => account,
         Err(reason) => return GithubAuthResolution::Unavailable(metadata(None, Some(reason))),
     };
@@ -602,41 +498,6 @@ mod tests {
     fn rejects_invalid_api_hosts() -> Result<()> {
         ensure!(github_host(Some("github.example.com")).is_err());
         ensure!(github_host(Some("https://")).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn status_uses_active_login_and_rejects_unavailable_or_ambiguous_entries() -> Result<()> {
-        let status = |entries: &str| -> Result<GhAuthStatus> {
-            Ok(serde_json::from_str(&format!(
-                r#"{{"hosts":{{"GitHub.com":{entries}}}}}"#
-            ))?)
-        };
-        let accounts = status(
-            r#"[{"user":"first","active":false},{"login":"second","active":true,"state":"success"}]"#,
-        )?;
-        assert_eq!(accounts.account("github.com"), Ok(Some("second".into())));
-        assert_eq!(
-            accounts.account("elsewhere.example"),
-            Err(GithubAuthReason::GhHostAmbiguous)
-        );
-        for entries in ["[]", r#"[{"active":false}]"#, r#"[{"state":"error"}]"#] {
-            assert_eq!(
-                status(entries)?.account("github.com"),
-                Err(GithubAuthReason::GhLoggedOut)
-            );
-        }
-        for entries in [
-            r#"[{"active":true},{"active":true}]"#,
-            r#"[{"user":"one"},{"user":"two"}]"#,
-            r#"[{"user":"one","login":"two","active":true}]"#,
-            r#"[{"user":"name\nextra"}]"#,
-        ] {
-            assert_eq!(
-                status(entries)?.account("github.com"),
-                Err(GithubAuthReason::GhMalformedOutput)
-            );
-        }
         Ok(())
     }
 
