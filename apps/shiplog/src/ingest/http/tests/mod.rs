@@ -160,6 +160,38 @@ fn provider_errors_do_not_include_private_response_or_query_values() -> Result<(
 }
 
 #[test]
+fn sending_one_byte_at_a_time_cannot_renew_the_page_deadline() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let worker = std::thread::spawn(move || -> Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        read_request(&mut stream)?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\n")?;
+        for _ in 0..20 {
+            if stream.write_all(b" ").is_err() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        // Without a total deadline the client would accept the complete JSON.
+        let _ = stream.write_all(b"0");
+        Ok(())
+    });
+
+    let request = provider_client()?.get(&endpoint);
+    let response = super::send_with_timeout(request, "fixture", Duration::from_millis(350))?;
+    let result = super::decode_json::<u64>(response);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("deadline fixture panicked"))??;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "failed to read provider response"
+    );
+    Ok(())
+}
+
+#[test]
 fn page_limit_counts_actual_bytes_including_trailing_whitespace() -> Result<()> {
     let text = br#"{"ok":true}"#;
     let parsed: serde_json::Value = super::decode_page(&text[..], text.len() as u64)?;

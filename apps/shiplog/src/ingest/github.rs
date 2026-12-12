@@ -546,13 +546,14 @@ impl GithubIngestor {
             req = req.bearer_auth(t);
         }
         let resp = super::http::send(req, "GitHub")?;
-        self.throttle();
-
         let status = resp.status();
         self.record_rate_limit_headers(bucket, resp.headers(), status.as_u16());
 
-        super::http::check_status(&resp, "GitHub")?;
-        super::http::decode_json(resp).context("parse GitHub response")
+        let result = super::http::check_status(&resp, "GitHub")
+            .and_then(|()| super::http::decode_json(resp).context("parse GitHub response"));
+        // Configured pacing must not consume the response body deadline.
+        self.throttle();
+        result
     }
 
     fn record_live_api_request(&self, bucket: GithubApiBucket) -> Result<()> {

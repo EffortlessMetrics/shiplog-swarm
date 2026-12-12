@@ -8,6 +8,8 @@ use std::io::{BufReader, Read};
 use std::time::Duration;
 use url::Url;
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Build the client used by both identity lookup and evidence collection.
 pub fn provider_client() -> Result<Client> {
     // A redirect to a different origin could disclose a provider-specific
@@ -24,7 +26,7 @@ pub fn provider_client() -> Result<Client> {
     Client::builder()
         .user_agent(concat!("shiplog/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .timeout(REQUEST_TIMEOUT)
         .redirect(redirects)
         .build()
         .context("build provider HTTP client")
@@ -33,7 +35,17 @@ pub fn provider_client() -> Result<Client> {
 /// Keep diagnostic chains safe to write to a failure receipt. Request URLs
 /// can contain private search terms or opaque pagination tokens.
 pub fn send(request: RequestBuilder, provider: &'static str) -> Result<Response> {
-    request.send().map_err(|error| {
+    send_with_timeout(request, provider, REQUEST_TIMEOUT)
+}
+
+fn send_with_timeout(
+    request: RequestBuilder,
+    provider: &'static str,
+    timeout: Duration,
+) -> Result<Response> {
+    // The blocking client's timeout restarts on every read. The request
+    // timeout also covers the entire response body, even if it trickles in.
+    request.timeout(timeout).send().map_err(|error| {
         let reason = if error.is_timeout() {
             "request timed out"
         } else if error.is_connect() {
