@@ -1,5 +1,9 @@
 //! Comprehensive CLI integration tests using `assert_cmd` and `predicates`.
 
+#[cfg(unix)]
+#[path = "cli/github_auth.rs"]
+mod github_auth;
+
 use anyhow::Context;
 use assert_cmd::Command;
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
