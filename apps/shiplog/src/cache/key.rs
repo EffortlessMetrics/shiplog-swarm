@@ -3,6 +3,8 @@
 //! This crate intentionally has one responsibility:
 //! constructing stable cache-key strings for API request shapes.
 
+use sha2::{Digest, Sha256};
+
 /// Cache key builder for API requests.
 pub struct CacheKey;
 
@@ -36,13 +38,29 @@ impl CacheKey {
         format!("gitlab:mr:notes:project{project_id}:mr{mr_iid}:page{page}")
     }
 
-    fn hash_query(query: &str) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
+    /// Bind a request to its API origin, path prefix and credential context.
+    ///
+    /// The database sees a versioned digest only, never a raw credential or
+    /// a reusable token-only identifier. Older unscoped rows have no reliable
+    /// provenance and must not be used as a fallback.
+    #[must_use]
+    pub fn for_api(api_base: &str, token: Option<&str>, request: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"shiplog:api-cache:v2");
+        hash.update([u8::from(token.is_some())]);
+        for field in [
+            api_base.trim_end_matches('/'),
+            request,
+            token.unwrap_or_default(),
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        format!("v2:{}", hex::encode(hash.finalize()))
+    }
 
-        let mut hasher = DefaultHasher::new();
-        query.hash(&mut hasher);
-        format!("{:x}", hasher.finish())
+    fn hash_query(query: &str) -> String {
+        hex::encode(Sha256::digest(query.as_bytes()))
     }
 }
 

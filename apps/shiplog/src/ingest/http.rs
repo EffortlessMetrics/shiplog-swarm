@@ -1,0 +1,155 @@
+//! Shared transport and URL validation for authenticated provider requests.
+
+use anyhow::{Context, Result, ensure};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::redirect::Policy;
+use serde::de::DeserializeOwned;
+use std::io::{BufReader, Read};
+use std::time::Duration;
+use url::Url;
+
+/// Build the client used by both identity lookup and evidence collection.
+pub fn provider_client() -> Result<Client> {
+    // A redirect to a different origin could disclose a provider-specific
+    // credential header (e.g. PRIVATE-TOKEN). Keep the standard redirect cap.
+    let redirects = Policy::custom(|attempt| {
+        if attempt.previous().first().is_some_and(|initial| {
+            initial.origin() == attempt.url().origin() && !has_user_info(attempt.url())
+        }) {
+            Policy::default().redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    });
+    Client::builder()
+        .user_agent(concat!("shiplog/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(redirects)
+        .build()
+        .context("build provider HTTP client")
+}
+
+/// Keep diagnostic chains safe to write to a failure receipt. Request URLs
+/// can contain private search terms or opaque pagination tokens.
+pub fn send(request: RequestBuilder, provider: &'static str) -> Result<Response> {
+    request.send().map_err(|error| {
+        let reason = if error.is_timeout() {
+            "request timed out"
+        } else if error.is_connect() {
+            "connection failed"
+        } else if error.is_redirect() {
+            "redirect failed"
+        } else if error.is_builder() {
+            "invalid request settings"
+        } else {
+            "request failed"
+        };
+        anyhow::anyhow!("{provider} {reason}")
+    })
+}
+
+/// Provider and proxy error bodies may echo credentials. Use only the
+/// status and the presence of documented rate-limit signals.
+pub fn check_status(response: &Response, provider: &'static str) -> Result<()> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let headers = response.headers();
+    let limited = status.as_u16() == 429
+        || (status.as_u16() == 403
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|n| n == "0")));
+    if limited {
+        anyhow::bail!("{provider} API rate limit exceeded ({status})");
+    }
+    if status.as_u16() == 401 {
+        anyhow::bail!("{provider} authentication failed ({status})");
+    }
+    anyhow::bail!("{provider} API error {status}")
+}
+
+// Bound each decoded JSON page independently, including chunked bodies.
+// An advertised length is only a fast rejection hint.
+const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Stream a single provider response without including returned values
+/// or the raw serde error in CLI output or saved failure reports.
+pub fn decode_json<T: DeserializeOwned>(response: Response) -> Result<T> {
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|n| n <= MAX_JSON_BYTES),
+        "provider JSON response exceeds {MAX_JSON_BYTES} bytes"
+    );
+    decode_page(response, MAX_JSON_BYTES)
+}
+
+fn decode_page<T: DeserializeOwned>(body: impl Read, limit: u64) -> Result<T> {
+    let mut capped = body.take(limit + 1);
+    let parsed = serde_json::from_reader(BufReader::new(&mut capped));
+    ensure!(
+        capped.limit() > 0,
+        "provider JSON response exceeds {limit} bytes"
+    );
+    parsed.map_err(|error| {
+        if error.is_io() {
+            anyhow::anyhow!("failed to read provider response")
+        } else {
+            anyhow::anyhow!(
+                "invalid provider JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            )
+        }
+    })
+}
+
+fn has_user_info(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// Require the authority to be present in the input. Browser-style URL
+/// recovery can silently turn the first path segment into a hostname.
+pub(super) fn parse_web_base(api_base: &str, name: &str) -> Result<Url> {
+    let authority = api_base
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        })
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .with_context(|| format!("{name} must include an HTTP(S) authority"))?;
+    ensure!(
+        !authority.is_empty()
+            && !authority.ends_with(':')
+            && !authority.contains('@')
+            && !api_base.contains('\\')
+            && !api_base
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+        "Invalid {name} authority"
+    );
+    let parsed = Url::parse(api_base).with_context(|| format!("parse {name} URL"))?;
+    ensure!(
+        parsed.has_host()
+            && !has_user_info(&parsed)
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "{name} must not contain credentials, a query or a fragment"
+    );
+    Ok(parsed)
+}
+
+pub(super) fn build_url_with_params(base: &str, params: &[(&str, String)]) -> Result<Url> {
+    let mut url = Url::parse(base).context("parse provider URL")?;
+    if !params.is_empty() {
+        url.query_pairs_mut().extend_pairs(params);
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
