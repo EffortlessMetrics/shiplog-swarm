@@ -156,6 +156,13 @@ A usable environment credential stops shiplog from running `gh` at all, so
 `shiplog auth github status` or `shiplog doctor --setup` to see which source
 was chosen; both name it.
 
+For the fallback, shiplog matches the selected host and uses its active
+account. A single account without an active flag is accepted for older
+versions of `gh`. Ambiguous logins, a logged-out host, and malformed output
+leave the credential unavailable. Each discovery command has a five-second
+deadline. Status output is limited to 1 MiB and token output to 16 KiB.
+Command output stays in memory and diagnostics omit raw responses.
+
 The full contract is in
 [SHIPLOG-SPEC-0012](specs/SHIPLOG-SPEC-0012-github-credential-resolution.md).
 
