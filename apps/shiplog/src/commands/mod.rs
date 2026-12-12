@@ -35,6 +35,94 @@ fn run_share_preflight(options: &ShareOptions, bundle_profile: BundleProfile) ->
     )
 }
 
+// The typed reader already validated values. Compare only the fields supplied
+// by the file so that equivalent timestamps and omitted optional fields work.
+fn has_unknown_coverage_fields(raw: &serde_json::Value, parsed: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    match raw {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            parsed
+                .get(key)
+                .is_none_or(|known| has_unknown_coverage_fields(value, known))
+        }),
+        Value::Array(items) => items.iter().enumerate().any(|(index, value)| {
+            parsed
+                .get(index)
+                .is_none_or(|known| has_unknown_coverage_fields(value, known))
+        }),
+        _ => false,
+    }
+}
+
+fn run_share(options: ShareOptions, profile: BundleProfile) -> Result<()> {
+    use shiplog::bundle::{self, RunArtifactPaths};
+
+    run_share_preflight(&options, profile.clone())?;
+    let key = RedactionKey::resolve_for_share(options.redact_key, &profile)?;
+    let run_dir = resolve_render_run_dir(&options.out, options.run, options.latest)?;
+    let paths = RunArtifactPaths::new(&run_dir);
+    let ingest = load_run_ingest(&run_dir)?;
+    // The ZIP writer copies coverage verbatim. Never export extra fields that
+    // deserialization silently dropped, or strip them from the original run.
+    if options.zip {
+        let path = paths.coverage_manifest();
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
+        )?;
+        if has_unknown_coverage_fields(&raw, &serde_json::to_value(&ingest.coverage)?) {
+            anyhow::bail!(
+                "coverage.manifest.json contains unrecognized fields. Rerun intake before sharing a ZIP."
+            );
+        }
+    }
+    let (workstreams, _, ws_path) = load_effective_workstreams_for_run(&run_dir)?;
+    let redactor = DeterministicRedactor::new(key.engine_key().as_bytes());
+    let cache_path = DeterministicRedactor::cache_path(&run_dir);
+    let _ = redactor.load_cache(&cache_path);
+
+    // A full refresh would apply this profile's receipt limits to the internal
+    // packet and the other share, invalidating an already verified export.
+    let packet = render_share_packet(
+        &profile,
+        &redactor,
+        &ingest.coverage,
+        &ingest.events,
+        &workstreams,
+    )?;
+    let packet_path = paths.profile_packet(profile.as_str());
+    let profile_dir = run_dir.join(bundle::DIR_PROFILES).join(profile.as_str());
+    std::fs::create_dir_all(&profile_dir)
+        .with_context(|| format!("create profile directory {profile_dir:?}"))?;
+    std::fs::write(&packet_path, packet)
+        .with_context(|| format!("write {profile} packet to {packet_path:?}"))?;
+    redactor
+        .save_cache(&cache_path)
+        .with_context(|| format!("save redaction cache to {cache_path:?}"))?;
+
+    bundle::write_bundle_manifest(&run_dir, &ingest.coverage.run_id, &profile)?;
+    let zip_path = if options.zip {
+        let path = bundle::zip_path_for_profile(&run_dir, profile.as_str());
+        bundle::write_zip(&run_dir, &path, &profile)?;
+        Some(path)
+    } else {
+        None
+    };
+
+    let outputs = shiplog::engine::RunOutputs {
+        out_dir: run_dir,
+        packet_md: paths.packet_md(),
+        workstreams_yaml: ws_path,
+        ledger_events_jsonl: paths.ledger_events(),
+        coverage_manifest_json: paths.coverage_manifest(),
+        bundle_manifest_json: paths.bundle_manifest(),
+        zip_path,
+    };
+    let manifest_path = write_share_manifest(&outputs, &profile, &key)?;
+    print_share_outputs(&outputs, &profile, &manifest_path);
+    Ok(())
+}
+
 pub(super) fn dispatch() -> Result<()> {
     let cli = Cli::parse();
     let command = match cli.cmd {
@@ -223,50 +311,8 @@ pub(super) fn dispatch() -> Result<()> {
         }
 
         Command::Share { cmd } => match cmd {
-            ShareCommand::Manager(options) => {
-                let bundle_profile = BundleProfile::Manager;
-                run_share_preflight(&options, bundle_profile.clone())?;
-                let redaction_key =
-                    RedactionKey::resolve_for_share(options.redact_key, &bundle_profile)?;
-                let outputs = render_existing_run(RenderExistingArgs {
-                    out: &options.out,
-                    run: options.run,
-                    latest: options.latest,
-                    user: None,
-                    window_label: None,
-                    redaction_key: redaction_key.clone(),
-                    bundle_profile,
-                    mode: RenderPacketMode::Packet,
-                    receipt_limit: None,
-                    appendix: None,
-                    zip: options.zip,
-                })?;
-                let manifest_path =
-                    write_share_manifest(&outputs, &BundleProfile::Manager, &redaction_key)?;
-                print_share_outputs(&outputs, &BundleProfile::Manager, &manifest_path);
-            }
-            ShareCommand::Public(options) => {
-                let bundle_profile = BundleProfile::Public;
-                run_share_preflight(&options, bundle_profile.clone())?;
-                let redaction_key =
-                    RedactionKey::resolve_for_share(options.redact_key, &bundle_profile)?;
-                let outputs = render_existing_run(RenderExistingArgs {
-                    out: &options.out,
-                    run: options.run,
-                    latest: options.latest,
-                    user: None,
-                    window_label: None,
-                    redaction_key: redaction_key.clone(),
-                    bundle_profile,
-                    mode: RenderPacketMode::Packet,
-                    receipt_limit: None,
-                    appendix: None,
-                    zip: options.zip,
-                })?;
-                let manifest_path =
-                    write_share_manifest(&outputs, &BundleProfile::Public, &redaction_key)?;
-                print_share_outputs(&outputs, &BundleProfile::Public, &manifest_path);
-            }
+            ShareCommand::Manager(options) => run_share(options, BundleProfile::Manager)?,
+            ShareCommand::Public(options) => run_share(options, BundleProfile::Public)?,
             ShareCommand::Explain { cmd } => match cmd {
                 ShareExplainCommand::Manager(options) => {
                     explain_share_profile(options, BundleProfile::Manager)?;

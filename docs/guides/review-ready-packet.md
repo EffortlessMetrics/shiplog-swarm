@@ -269,8 +269,21 @@ shiplog share verify public --latest --strict
 shiplog share public --latest --zip
 ```
 
-Strict verification is a guardrail, not a privacy guarantee. Review the rendered
-public packet before it leaves your organization.
+Each share command writes the selected profile and preserves the internal
+packet and the other profile's packet. The run's `bundle.manifest.json`
+describes the most recent bundle. After exporting both profiles, check each
+packet and its ZIP against its own `share.manifest.json`.
+
+```bash
+shiplog share verify manifest --profile manager --latest
+shiplog share verify manifest --profile public --latest
+```
+
+Review both files in a ZIP before sending it. The strict public scan checks
+the Markdown packet. The ZIP also contains `coverage.manifest.json`, which
+can include user labels, source queries, and notes. If coverage contains
+unrecognized fields, ZIP export stops before writing. Rerun intake to produce
+a fresh coverage file.
 
 Do not use the share commands as a reason to cut a release. In the post-0.8 soak
 lane, the goal is to prove the packet is understandable and share-safe before
