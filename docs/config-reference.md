@@ -157,8 +157,9 @@ A usable environment credential stops shiplog from running `gh` at all, so
 was chosen; both name it.
 
 For the fallback, shiplog matches the selected host and uses its active
-account. A single account without an active flag is accepted for older
-versions of `gh`. Ambiguous logins, a logged-out host, and malformed output
+account. The selected record must have a login or user name. A single named
+account without an active flag is accepted for older versions of `gh`.
+Ambiguous logins, a logged-out host, and malformed output
 leave the credential unavailable. Each discovery command has a five-second
 deadline. Status output is limited to 1 MiB and token output to 16 KiB.
 Command output stays in memory and diagnostics omit raw responses.

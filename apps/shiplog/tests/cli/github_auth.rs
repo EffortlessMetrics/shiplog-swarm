@@ -175,3 +175,17 @@ fn empty_legacy_record_is_not_an_authenticated_host() -> CliTestResult {
     }
     Ok(())
 }
+
+#[test]
+fn active_or_successful_status_still_requires_a_named_login() -> CliTestResult {
+    for entry in [
+        r#"{"active":true}"#,
+        r#"{"state":"success"}"#,
+        r#"{"user":null,"login":null,"active":true,"state":"success"}"#,
+        r#"{"user":"","active":true}"#,
+        r#"{"login":"named","active":false},{"active":true}"#,
+    ] {
+        assert_invalid_status(&format!(r#"{{"hosts":{{"github.com":[{entry}]}}}}"#))?;
+    }
+    Ok(())
+}

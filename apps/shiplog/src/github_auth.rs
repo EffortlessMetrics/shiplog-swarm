@@ -319,10 +319,7 @@ fn resolve_from_gh(host: String) -> GithubAuthResolution {
 
     // Only publish advisory identity after obtaining a valid credential.
     // A broken helper may put its token in both fields.
-    if account
-        .as_deref()
-        .is_some_and(|name| name.contains(secret.as_str()))
-    {
+    if account.contains(secret.as_str()) {
         return GithubAuthResolution::Unavailable(metadata(
             None,
             Some(GithubAuthReason::GhMalformedOutput),
@@ -331,7 +328,7 @@ fn resolve_from_gh(host: String) -> GithubAuthResolution {
 
     GithubAuthResolution::Available(GithubCredential {
         secret,
-        metadata: metadata(account, None),
+        metadata: metadata(Some(account), None),
     })
 }
 

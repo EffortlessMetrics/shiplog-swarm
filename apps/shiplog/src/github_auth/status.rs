@@ -6,10 +6,7 @@ use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
 use std::marker::PhantomData;
 
-pub(super) fn account_for_host(
-    bytes: &[u8],
-    host: &str,
-) -> Result<Option<String>, GithubAuthReason> {
+pub(super) fn account_for_host(bytes: &[u8], host: &str) -> Result<String, GithubAuthReason> {
     let JsonObject(status) = serde_json::from_slice::<JsonObject<GhAuthStatus>>(bytes)
         .map_err(|_| GithubAuthReason::GhMalformedOutput)?;
     status.account(host)
@@ -80,7 +77,7 @@ struct GhHost {
 }
 
 impl GhAuthStatus {
-    fn account(&self, host: &str) -> Result<Option<String>, GithubAuthReason> {
+    fn account(&self, host: &str) -> Result<String, GithubAuthReason> {
         if self.hosts.is_empty() {
             return Err(GithubAuthReason::GhLoggedOut);
         }
@@ -124,21 +121,21 @@ impl GhAuthStatus {
         {
             return Err(GithubAuthReason::GhMalformedOutput);
         }
-        let account = entry.user.as_ref().or(entry.login.as_ref());
-        // A legacy login can omit an active flag. An object with no
-        // recognized evidence of authentication is not a legacy login.
-        if account.is_none() && entry.active.is_none() && entry.state.is_none() {
+        // Legacy entries can lack an active flag. Neither an active flag
+        // nor a success state on its own establishes an account name.
+        let account = entry
+            .user
+            .as_ref()
+            .or(entry.login.as_ref())
+            .ok_or(GithubAuthReason::GhMalformedOutput)?;
+        if account.is_empty()
+            || !account
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'[' | b']'))
+        {
             return Err(GithubAuthReason::GhMalformedOutput);
         }
-        if account.is_some_and(|name| {
-            name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'[' | b']'))
-        }) {
-            return Err(GithubAuthReason::GhMalformedOutput);
-        }
-        Ok(account.cloned())
+        Ok(account.clone())
     }
 }
 
@@ -167,10 +164,7 @@ mod tests {
     fn status_allows_legacy_login_and_ignores_unrelated_fields() {
         let status =
             br#"{"hosts":{"github.com":[{"login":"octocat","gitProtocol":"https","other":[1]}]}}"#;
-        assert_eq!(
-            account_for_host(status, "github.com"),
-            Ok(Some("octocat".into()))
-        );
+        assert_eq!(account_for_host(status, "github.com"), Ok("octocat".into()));
     }
 
     #[test]
@@ -183,7 +177,7 @@ mod tests {
         let accounts = status(
             r#"[{"user":"first","active":false},{"login":"second","active":true,"state":"success"}]"#,
         )?;
-        assert_eq!(accounts.account("github.com"), Ok(Some("second".into())));
+        assert_eq!(accounts.account("github.com"), Ok("second".into()));
         assert_eq!(
             accounts.account("elsewhere.example"),
             Err(GithubAuthReason::GhHostAmbiguous)
@@ -199,6 +193,9 @@ mod tests {
             r#"[{"user":"one"},{"user":"two"}]"#,
             r#"[{"user":"one","login":"two","active":true}]"#,
             r#"[{}]"#,
+            r#"[{"active":true}]"#,
+            r#"[{"state":"success"}]"#,
+            r#"[{"user":null,"active":true,"state":"success"}]"#,
             r#"[{"user":"name\nextra"}]"#,
         ] {
             assert_eq!(
