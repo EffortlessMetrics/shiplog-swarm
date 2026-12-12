@@ -251,3 +251,34 @@ mod prop {
         }
     }
 }
+
+#[test]
+fn scoped_keys_bind_one_request_without_storing_endpoint_or_token_text() {
+    let api = "https://gitlab.internal.example/api/v4";
+    let token = Some("opaque-test-value");
+    let notes = CacheKey::mr_notes(11, 5, 2);
+    let scoped = CacheKey::for_api(api, token, &notes);
+    assert_eq!(scoped, CacheKey::for_api(&format!("{api}/"), token, &notes));
+    assert!(scoped.starts_with("v2:"));
+    for text in ["gitlab", "internal", "opaque-test-value", &notes] {
+        assert!(!scoped.contains(text));
+    }
+    for other in [
+        CacheKey::for_api("https://gitlab.com/api/v4", token, &notes),
+        CacheKey::for_api("https://gitlab.internal.example/other", token, &notes),
+        CacheKey::for_api(api, Some("different"), &notes),
+        CacheKey::for_api(api, None, &notes),
+        CacheKey::for_api(api, token, &CacheKey::mr_notes(11, 5, 3)),
+        CacheKey::for_api(api, token, &CacheKey::pr_reviews("url", 2)),
+    ] {
+        assert_ne!(scoped, other);
+    }
+    assert_ne!(
+        CacheKey::for_api("ab", token, "c"),
+        CacheKey::for_api("a", token, "bc")
+    );
+    assert_ne!(
+        CacheKey::for_api(api, None, &notes),
+        CacheKey::for_api(api, Some(""), &notes)
+    );
+}

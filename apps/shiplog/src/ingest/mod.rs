@@ -3,6 +3,7 @@
 pub mod git;
 pub mod github;
 pub mod gitlab;
+pub mod http;
 pub mod jira;
 pub mod json;
 pub mod linear;

@@ -262,15 +262,37 @@ Required when enabled: either `user` or `me = true`, but not both.
 | Field | Notes |
 |-------|-------|
 | `user` | GitHub login to query. |
-| `me` | Infer the authenticated user via `GITHUB_TOKEN`. |
+| `me` | Infer the authenticated user using [GitHub credential resolution](#github-credential-resolution). |
 | `mode` | `merged` or `created`; defaults to `merged`. |
 | `repo_owners` | Optional owner inclusion scope for actor-first GitHub harvests. Empty means actor-wide. Matching events are kept after actor search; shiplog does not crawl repositories. |
 | `include_reviews` | Overrides `defaults.include_reviews`. |
 | `no_details` | Skip detail fetches when true. |
 | `throttle_ms` | Delay between provider requests. |
-| `api_base` | API base URL; defaults to `https://api.github.com`. |
+| `api_base` | HTTPS API root, default `https://api.github.com`. For GitHub Enterprise Server use `https://github.example.com/api/v3`. |
 | `cache_dir` | Source cache directory. For GitHub this stores search probes, search pages, PR details, and PR review pages. |
 | `no_cache` | Disable this source cache when true. |
+
+The API root needs an explicit host. Omit credentials, query parameters
+and fragments. HTTP is allowed only for local loopback tests. GitHub
+collection checks the repository and PR number on each API link. Use
+the final API root because provider requests refuse redirects, including
+redirects within the same site. A request has a
+10-second connection timeout and a 30-second total timeout. Each decoded
+JSON page is limited to 64 MiB.
+
+The cache separates requests by API root, request parameters and credential.
+Changing accounts or rotating a token can cause a cold start. Shiplog
+ignores older unscoped cache entries. The cache contains private provider
+data, so keep the directory out of shared archives.
+
+A complete, empty search probe needs no result page. A short page, repeated
+result, changed count or incomplete response can leave a window partial.
+Shiplog counts each repository and PR number once per search and ignores
+events outside the reporting window. If a merge timestamp is unavailable,
+a creation date in the window can still appear with unknown state and
+partial coverage. A rate limit during detail collection stops the harvest
+so activity can checkpoint instead of marking the window complete.
+Check the coverage receipt before treating a gap as inactivity.
 
 ### GitHub Activity Harvest
 
