@@ -38,6 +38,8 @@ printf '%s\n' 'raw-private-diagnostic' >&2
 case "$*" in
   'auth status --json hosts')
     case "$FIXTURE" in
+      duplicate) printf '%s\n' '{"hosts":{"github.com":[{"login":"one"}],"github.com":[{"login":"two"}]}}' ;;
+      conflict) printf '%s\n' '{"hosts":{"github.com":[{"active":true,"user":"one","login":"two"}]}}' ;;
       echoed-token) printf '%s\n' '{"hosts":{"github.com":[{"user":"raw-private-token","active":true}]}}' ;;
       signed-out) printf '%s\n' '{"hosts":{"github.com":[]}}' ;;
       wrong-host) printf '%s\n' '{"hosts":{"other.example":[{"user":"other"}]}}' ;;
@@ -54,6 +56,8 @@ esac
     )?;
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o700))?;
     for (fixture, reason, called) in [
+        ("duplicate", Some("gh_host_ambiguous"), false),
+        ("conflict", Some("gh_malformed_output"), false),
         ("signed-out", Some("gh_logged_out"), false),
         ("wrong-host", Some("gh_host_ambiguous"), false),
         ("malformed", Some("gh_malformed_output"), false),
@@ -81,6 +85,42 @@ esac
             assert_eq!(json["source"], "gh_cli");
         }
         assert_eq!(dir.join("token-called").exists(), called, "{fixture}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_authorities_never_select_credentials_or_invoke_gh() -> CliTestResult {
+    let dir = TempDir::new()?;
+    let stub = dir.path().join("gh");
+    fs::write(&stub, "#!/bin/sh\nprintf called > called\n")?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700))?;
+    for base in [
+        "https:///api/v3",
+        "https:gh.example:8443/api/v3",
+        r"https://corp.example\other",
+        "https://@example.com",
+    ] {
+        fs::write(
+            dir.path().join("shiplog.toml"),
+            format!("[sources.github]\napi_base = '{base}'\n"),
+        )?;
+        for supply_env in [true, false] {
+            let mut cmd = shiplog_cmd();
+            cmd.current_dir(dir.path()).env("PATH", dir.path());
+            if supply_env {
+                cmd.env("GITHUB_ENTERPRISE_TOKEN", "fixture-secret");
+            }
+            cmd.args(["auth", "github", "status", "--json"])
+                .assert()
+                .failure()
+                .stdout(
+                    predicate::str::contains("invalid_api_base")
+                        .and(predicate::str::contains("fixture-secret").not()),
+                )
+                .stderr(predicate::str::contains("fixture-secret").not());
+            assert!(!dir.path().join("called").exists());
+        }
     }
     Ok(())
 }

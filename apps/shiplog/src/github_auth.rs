@@ -1,6 +1,5 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::process::Command;
 use std::time::Duration;
@@ -178,17 +177,6 @@ pub fn resolve(api_base: Option<&str>) -> GithubAuthResolution {
         }
     };
 
-    let api_base = api_base.unwrap_or("https://api.github.com");
-    if shiplog::ingest::github::validate_https_api_base(api_base).is_err() {
-        return GithubAuthResolution::Unavailable(GithubAuthMetadata {
-            source: GithubAuthSource::Unavailable,
-            host,
-            account: None,
-            availability: GithubAuthAvailability::Unavailable,
-            reason: Some(GithubAuthReason::InvalidApiBase),
-        });
-    }
-
     // Reading all environment variables both copies unrelated secrets and
     // panics if an unrelated variable is not valid UTF-8.
     if let Some((source, secret)) = environment_credential(&host, |name| std::env::var(name).ok()) {
@@ -209,15 +197,8 @@ pub fn resolve(api_base: Option<&str>) -> GithubAuthResolution {
 
 fn github_host(api_base: Option<&str>) -> Result<String, GithubAuthReason> {
     let api_base = api_base.unwrap_or("https://api.github.com");
-    let url = url::Url::parse(api_base).map_err(|_| GithubAuthReason::InvalidApiBase)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(GithubAuthReason::InvalidApiBase);
-    }
+    let url = shiplog::ingest::github::parse_api_base(api_base)
+        .map_err(|_| GithubAuthReason::InvalidApiBase)?;
     let host = url
         .host()
         .ok_or(GithubAuthReason::InvalidApiBase)?
@@ -268,7 +249,37 @@ fn is_local_test_host(host: &str) -> bool {
 
 #[derive(Debug, Deserialize)]
 struct GhAuthStatus {
-    hosts: BTreeMap<String, Vec<GhHost>>,
+    #[serde(deserialize_with = "host_entries")]
+    hosts: HostEntries,
+}
+
+type HostEntries = Vec<(String, Vec<GhHost>)>;
+
+// A map would silently keep only the last JSON member for a repeated
+// hostname. Preserve every entry for the case-insensitive ambiguity check.
+fn host_entries<'de, D: serde::Deserializer<'de>>(input: D) -> Result<HostEntries, D::Error> {
+    struct Hosts;
+
+    impl<'de> serde::de::Visitor<'de> for Hosts {
+        type Value = HostEntries;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("accounts grouped by hostname")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut hosts = Vec::new();
+            while let Some(entry) = map.next_entry()? {
+                hosts.push(entry);
+            }
+            Ok(hosts)
+        }
+    }
+
+    input.deserialize_map(Hosts)
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +324,11 @@ impl GhAuthStatus {
             .is_some_and(|state| !state.eq_ignore_ascii_case("success"))
         {
             return Err(GithubAuthReason::GhLoggedOut);
+        }
+        if let (Some(user), Some(login)) = (&entry.user, &entry.login)
+            && !user.eq_ignore_ascii_case(login)
+        {
+            return Err(GithubAuthReason::GhMalformedOutput);
         }
         let account = entry.user.as_ref().or(entry.login.as_ref());
         if account.is_some_and(|name| {
@@ -446,6 +462,7 @@ fn gh_command(arguments: &[&str]) -> Command {
 mod tests {
     use super::*;
     use anyhow::{anyhow, ensure};
+    use std::collections::BTreeMap;
 
     fn unavailable_metadata(reason: GithubAuthReason) -> GithubAuthMetadata {
         GithubAuthMetadata {
@@ -612,6 +629,7 @@ mod tests {
         for entries in [
             r#"[{"active":true},{"active":true}]"#,
             r#"[{"user":"one"},{"user":"two"}]"#,
+            r#"[{"user":"one","login":"two","active":true}]"#,
             r#"[{"user":"name\nextra"}]"#,
         ] {
             assert_eq!(
@@ -644,6 +662,13 @@ mod tests {
             "https://host/api?key=marker",
             "https://host/#marker",
             "ftp://localhost",
+            "https:///api/v3",
+            "https:gh.example:8443/api/v3",
+            "https://@example.com",
+            "https://foo\tbar.example/",
+            r"https://example.org\api",
+            "https://example.org:/api",
+            " https://example.org",
         ] {
             assert_eq!(
                 github_host(Some(url)),
