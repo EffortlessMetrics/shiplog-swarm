@@ -83,8 +83,12 @@ disagrees, any unknown repository, and any fork identity.
 
 The checker verifies, per role:
 
-- **Dependabot** — swarm must retain authoritative update entries; source must
-  declare an empty `updates:` list.
+- **Dependabot** — swarm must keep nonempty update entries in
+  `.github/dependabot.yml`. Source disables scheduled version updates by
+  [omitting that file](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/configure-version-updates).
+  The checker also accepts the legacy empty list on source during migration.
+  It rejects an alternate `.github/dependabot.yaml` on either repo.
+  Repository settings for security updates are independent.
 - **Workflow permissions** — source routine workflows may not grant
   `contents: write` or any other `write` scope; only the source release-authority
   jobs (`create-release`, `upload-assets` in `release.yml`) may declare
@@ -105,8 +109,29 @@ The checker verifies, per role:
   `author_login` input for synthetic actor proof, and remain metadata-only
   (`contents: read`, `pull-requests: read`, no checkout or named secrets).
 
-Intentional per-repository configuration differences (for example, source's empty
-Dependabot list or its release-writer `release.yml`) are classified as approved
+The guard's job condition must allow both event routes on the source repository.
+The two reviewed forms run for every PR or restrict PRs to both named bots.
+Both forms run for manual dispatch. The guard step must evaluate the actual
+PR author or the synthetic input without an additional condition. Neither
+the job nor the step may continue on error.
+
+GitHub's [public repository event policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+can block the trigger before any job runs. Inspect the run annotations if the
+required check is missing. If authorized, scope the source event policy to
+`.github/workflows/source-automation-guard.yml` and its two events only.
+Recheck the protected branch workflow before enabling it. Keep it free of
+checkout, PR code execution, secret references and write access. Confirm a
+real PR event produces the required check on the current head. A manually
+supplied actor exercises the script separately.
+
+For the 0.12 transition, first promote the checker that recognizes a missing
+source configuration. Then remove the source-only empty list before tagging.
+Run the source authority check and jactionlint on that tree. Keep the swarm
+update list intact. To roll back the checker, first restore the previous
+source configuration through a source governance PR.
+
+Per-repository differences such as the absence of a Dependabot schedule on
+source and the release writer in `release.yml` are classified as approved
 release governance in [`policy/source-only-paths.toml`](../../policy/source-only-paths.toml)
 so `repo-contract-report` treats them as governance, not product drift.
 
@@ -130,9 +155,12 @@ each bot identity to exercise the same reject path, and with an ordinary login
 to exercise the allowed path. Those runs prove actor classification and the
 workflow's fail-closed behavior; they do not prove GitHub branch protection or
 that an unprotected source branch cannot be merged.
-The guard is intentionally repository-gated, so the same workflow can travel
-through the swarm promotion tree without rejecting the swarm's authoritative
-automation. A failed guard is a handoff signal, not a source-side mutation path.
+
+Swarm carries a manual rehearsal with no token permissions. It cannot
+subscribe to PRs. GitHub checks event policy before any job condition, so
+a repository condition alone cannot prevent a startup failure on swarm.
+The promotion overlay retains the source-owned workflow that evaluates real
+PR authors. A failed guard sends remediation back to swarm.
 The source-role automation-authority check validates this guard's static contract;
 branch protection and required-check configuration remain separate GitHub controls.
 

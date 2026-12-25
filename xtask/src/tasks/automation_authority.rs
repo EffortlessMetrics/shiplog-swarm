@@ -86,13 +86,18 @@ pub fn run(workspace_root: &Path, role: RepositoryRole) -> Result<()> {
     )
 }
 
-pub fn run_pinned(workspace_root: &Path) -> Result<()> {
+/// The repository role this checkout is pinned to.
+pub fn pinned_role(workspace_root: &Path) -> Result<RepositoryRole> {
     let path = workspace_root.join("policy/automation-authority.toml");
     let policy: Policy = toml::from_str(
         &fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?,
     )
     .with_context(|| format!("parse {}", path.display()))?;
-    run(workspace_root, policy.repository_role)
+    Ok(policy.repository_role)
+}
+
+pub fn run_pinned(workspace_root: &Path) -> Result<()> {
+    run(workspace_root, pinned_role(workspace_root)?)
 }
 
 fn ci_bound_role(
@@ -132,20 +137,7 @@ fn inspect(workspace_root: &Path, role: RepositoryRole) -> Result<Vec<String>> {
         ));
     }
 
-    let dependabot_path = workspace_root.join(".github/dependabot.yml");
-    let dependabot_text = fs::read_to_string(&dependabot_path)
-        .with_context(|| format!("read {}", dependabot_path.display()))?;
-    let dependabot: Yaml = serde_yaml::from_str(&dependabot_text)
-        .with_context(|| format!("parse YAML {}", dependabot_path.display()))?;
-    let updates = yaml_get(&dependabot, "updates").and_then(Yaml::as_sequence);
-    match role {
-        RepositoryRole::Swarm if updates.is_none_or(Vec::is_empty) => findings
-            .push("swarm Dependabot must retain authoritative product update entries".to_string()),
-        RepositoryRole::Source if updates.is_none_or(|entries| !entries.is_empty()) => {
-            findings.push("source Dependabot must use an empty updates list".to_string())
-        }
-        _ => {}
-    }
+    inspect_dependabot(workspace_root, role, &mut findings)?;
 
     let workflows = workspace_root.join(".github/workflows");
     for entry in
@@ -165,6 +157,48 @@ fn inspect(workspace_root: &Path, role: RepositoryRole) -> Result<Vec<String>> {
         inspect_source_bot_guard(&workflows, &mut findings)?;
     }
     Ok(findings)
+}
+
+fn inspect_dependabot(root: &Path, role: RepositoryRole, findings: &mut Vec<String>) -> Result<()> {
+    let github = root.join(".github");
+    if github.join("dependabot.yaml").try_exists()? {
+        findings.push("unexpected .github/dependabot.yaml outside the governed .yml path".into());
+    }
+    let path = github.join("dependabot.yml");
+    if !path.try_exists()? {
+        if role == RepositoryRole::Swarm {
+            findings.push("swarm must retain .github/dependabot.yml".into());
+        }
+        return Ok(());
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let config: Yaml =
+        serde_yaml::from_str(&text).with_context(|| format!("parse YAML {}", path.display()))?;
+    let updates = yaml_get(&config, "updates").and_then(Yaml::as_sequence);
+    match role {
+        RepositoryRole::Swarm if updates.is_none_or(Vec::is_empty) => findings
+            .push("swarm Dependabot must retain authoritative product update entries".to_string()),
+        RepositoryRole::Source if updates.is_none_or(|entries| !entries.is_empty()) => {
+            findings.push("source Dependabot must be absent or have an empty updates list".into())
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// Match the two reviewed expressions. Checking for substrings accepts
+// mutually exclusive events, negation, and conditions disabled by a prefix.
+fn reviewed_guard_condition(condition: &str) -> bool {
+    const ALL_PRS: &str = "github.repository == 'EffortlessMetrics/shiplog' &&
+        (github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch')";
+    const BOT_PRS: &str = "github.repository == 'EffortlessMetrics/shiplog' &&
+        (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request_target' &&
+        (github.event.pull_request.user.login == 'dependabot[bot]' ||
+        github.event.pull_request.user.login == 'factory-droid[bot]')))";
+    [ALL_PRS, BOT_PRS]
+        .iter()
+        .any(|reviewed| condition.split_whitespace().eq(reviewed.split_whitespace()))
 }
 
 fn inspect_source_bot_guard(workflows: &Path, findings: &mut Vec<String>) -> Result<()> {
@@ -247,33 +281,31 @@ fn inspect_source_bot_guard(workflows: &Path, findings: &mut Vec<String>) -> Res
     let condition = yaml_get(job, "if")
         .and_then(Yaml::as_str)
         .unwrap_or_default();
-    let normalized_condition = condition.split_whitespace().collect::<String>();
-    let required_condition_markers = [
-        "github.repository=='EffortlessMetrics/shiplog'",
-        "github.event_name=='pull_request_target'",
-        "github.event_name=='workflow_dispatch'",
-    ];
-    if required_condition_markers
-        .iter()
-        .any(|required| !normalized_condition.contains(required))
-    {
+    if !reviewed_guard_condition(condition) {
         findings.push(
             "source automation guard job condition must include the source pull-request and synthetic dispatch events"
                 .to_string(),
         );
     }
+    if !requires_success(job) {
+        findings.push("source automation guard job must fail on a rejected actor".into());
+    }
     let steps = yaml_get(job, "steps")
         .and_then(Yaml::as_sequence)
         .context("source automation guard steps must be a sequence")?;
-    let run_scripts = steps
-        .iter()
-        .filter_map(|step| yaml_get(step, "run").and_then(Yaml::as_str))
-        .collect::<Vec<_>>();
-    let guard_run = run_scripts.iter().find(|run| {
-        run.lines()
-            .any(|line| line.trim() == r#"case "$PR_AUTHOR" in"#)
+    let active_guard = steps.iter().any(|step| {
+        const ACTOR: &str = "${{ github.event_name == 'workflow_dispatch' && inputs.author_login || github.event.pull_request.user.login }}";
+        let actor = yaml_get(step, "env")
+            .and_then(|env| yaml_get(env, "PR_AUTHOR"))
+            .and_then(Yaml::as_str);
+        yaml_get(step, "if").is_none()
+            && requires_success(step)
+            && actor.is_some_and(|value| value.split_whitespace().eq(ACTOR.split_whitespace()))
+            && yaml_get(step, "run")
+                .and_then(Yaml::as_str)
+                .is_some_and(source_guard_run_is_fail_closed)
     });
-    if !guard_run.is_some_and(|run| source_guard_run_is_fail_closed(run)) {
+    if !active_guard {
         findings.push(
             "source automation guard must contain an active fail-closed actor case".to_string(),
         );
@@ -301,6 +333,10 @@ fn inspect_source_bot_guard(workflows: &Path, findings: &mut Vec<String>) -> Res
         findings.push("source automation guard must not consume named secrets".to_string());
     }
     Ok(())
+}
+
+fn requires_success(value: &Yaml) -> bool {
+    yaml_get(value, "continue-on-error").is_none_or(|setting| setting.as_bool() == Some(false))
 }
 
 fn source_guard_run_is_fail_closed(run: &str) -> bool {
@@ -419,6 +455,14 @@ fn inspect_workflow(path: &Path, role: RepositoryRole, findings: &mut Vec<String
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let yaml: Yaml = serde_yaml::from_str(&text)
         .with_context(|| format!("parse workflow YAML {}", path.display()))?;
+    if role == RepositoryRole::Swarm && name == SOURCE_GUARD_WORKFLOW {
+        let on = yaml_get(&yaml, "on").and_then(Yaml::as_mapping);
+        if !on.is_some_and(|events| {
+            events.len() == 1 && events.contains_key(Yaml::String("workflow_dispatch".into()))
+        }) {
+            findings.push("swarm copy of the source automation guard must be manual only".into());
+        }
+    }
     let top_permissions = yaml_get(&yaml, "permissions");
     let jobs = yaml_get(&yaml, "jobs")
         .and_then(Yaml::as_mapping)
@@ -670,6 +714,100 @@ mod tests {
             )?;
         }
         ensure!(inspect(dir.path(), RepositoryRole::Source)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn swarm_guard_cannot_subscribe_to_pr_events() -> Result<()> {
+        let dir = fixture(RepositoryRole::Swarm, false)?;
+        let path = dir
+            .path()
+            .join(".github/workflows")
+            .join(SOURCE_GUARD_WORKFLOW);
+        for (events, valid) in [
+            ("{workflow_dispatch: {}}", true),
+            ("{workflow_dispatch: {}, pull_request_target: {}}", false),
+            ("[pull_request_target]", false),
+            ("pull_request", false),
+        ] {
+            fs::write(&path, format!("on: {events}\njobs: {{}}\n"))?;
+            let findings = inspect(dir.path(), RepositoryRole::Swarm)?;
+            ensure!(findings.is_empty() == valid, "{events}: {findings:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_source_can_omit_scheduled_updates() -> Result<()> {
+        for role in [RepositoryRole::Source, RepositoryRole::Swarm] {
+            let dir = fixture(role, false)?;
+            fs::remove_file(dir.path().join(".github/dependabot.yml"))?;
+            let findings = inspect(dir.path(), role)?;
+            ensure!(
+                findings.is_empty() == (role == RepositoryRole::Source),
+                "{findings:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_roles_reject_a_second_dependabot_configuration() -> Result<()> {
+        for role in [RepositoryRole::Source, RepositoryRole::Swarm] {
+            let dir = fixture(role, false)?;
+            fs::write(
+                dir.path().join(".github/dependabot.yaml"),
+                "updates:\n  - package-ecosystem: cargo\n",
+            )?;
+            let findings = inspect(dir.path(), role)?;
+            ensure!(
+                findings.iter().any(|s| s.contains("dependabot.yaml")),
+                "{findings:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_guard_rejects_unreachable_routes_and_untrusted_actor_selection() -> Result<()> {
+        for (old, new) in [
+            ("'pull_request_target' ||", "'pull_request_target' &&"),
+            (
+                "EffortlessMetrics/shiplog' &&",
+                "EffortlessMetrics/shiplog' ||",
+            ),
+            ("EffortlessMetrics/shiplog", "EffortlessMetrics/ship log"),
+            ("if: >-", "if: >-\n      false &&"),
+            (
+                "- name: Evaluate actor",
+                "- name: Evaluate actor\n        if: false",
+            ),
+            ("inputs.author_login ||", "inputs.other ||"),
+            (
+                "runs-on: ubuntu-latest",
+                "runs-on: ubuntu-latest\n    continue-on-error: true",
+            ),
+            (
+                "- name: Evaluate actor",
+                "- name: Evaluate actor\n        continue-on-error: true",
+            ),
+        ] {
+            let dir = fixture(RepositoryRole::Source, false)?;
+            let path = dir
+                .path()
+                .join(".github/workflows/source-automation-guard.yml");
+            let guard = fs::read_to_string(&path)?;
+            let edited = guard.replace(old, new);
+            ensure!(guard != edited, "no such fixture text: {old}");
+            fs::write(path, edited)?;
+            let findings = inspect(dir.path(), RepositoryRole::Source)?;
+            ensure!(
+                findings
+                    .iter()
+                    .any(|s| s.contains("source automation guard")),
+                "accepted {new:?}"
+            );
+        }
         Ok(())
     }
 

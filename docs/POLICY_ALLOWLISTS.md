@@ -126,7 +126,7 @@ If an entry's owner cannot be named, the entry should not be added.
 | `policy/generated-allowlist.toml` | `generator` (tool that produces it), `regenerate_command` |
 | `policy/executable-allowlist.toml` | `interpreter` (e.g. `bash`, `pwsh`) |
 | `policy/dependency-surface-allowlist.toml` | `surface` (Cargo.toml / workflow / lockfile), `dep_count_at_baseline` |
-| `policy/workflow-allowlist.toml` | `permissions[]`, `secrets_used[]`, `external_actions[]` |
+| `policy/workflow-allowlist.toml` | `permissions[]`, `secrets_used[]`, `external_actions[]`, optional `repository_role` (entry applies only in that repository) |
 | `policy/process-allowlist.toml` | `binary`, `argv_shape`, `network_reach` (bool) |
 | `policy/network-allowlist.toml` | `destination`, `auth_required` (bool), `lane` (build / test / release) |
 
