@@ -143,10 +143,22 @@ The topology section classifies the full source-ahead commit range and the
 changed paths. It reports raw tree identity separately from product-tree
 alignment, recognizes only exact, current entries in `source-only-paths.toml`
 as approved governance, and keeps unknown or product paths fail-closed as
-drift. This lets a later approved source governance commit coexist with the
-latest `promote/swarm-*` merge without hiding product changes. The local
-checkout section reports clean/dirty status, preserves visible entries for the
-known protected workspace roots `.claude/` and `target-audit/`, and only treats
+drift. An active transition in
+[`promotion-state.toml`](../plans/shiplog-swarm/promotion-state.toml) covers
+the recorded commit and, for a merge, the commits introduced relative to its
+first parent. Consumed receipts confer no coverage. Unexplained commits and
+unavailable evidence require review even when the final trees match.
+
+A regular source overlay has the source parent as its sole parent and
+records the swarm head in its trailers. The report verifies the checkpoint
+parents, swarm ancestry and matching merge tree. The overlay may differ from
+its swarm head only on approved source paths. Count that overlay as evidence,
+and exclude its landed swarm history from the pending count. Unrelated
+source commits still require review. The report does not replace the
+resolution-plan check in `promote --verify-only`.
+
+The local checkout section reports clean/dirty status, preserves entries for
+the known protected workspace roots `.claude/` and `target-audit/`, and only treats
 tracked changes or unknown untracked paths as blocking. It also reports any local
 branches already merged into source or swarm so agents can clean up their own
 merged branches deliberately. Its review commands check both GitHub repos for
@@ -163,7 +175,13 @@ merge commit against the swarm head, including both swarm and source proof, and
 lists any failed receipt checks with the missing field or required phrase. The
 branch-protection section checks that
 `shiplog-swarm/main` requires only `Shiplog Rust Small Result`, not conditional
-runner jobs. The receipt freshness section shows which latest swarm/source
+runner jobs. For source `main`, a legacy protection 404 triggers a paginated
+lookup of [all active rules for the branch](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch).
+Only an empty, complete result establishes that the branch is unprotected.
+Denied reads and incomplete data produce `unavailable` with unknown enforcement
+fields and a JSON `null` for `actual_required_status_checks`.
+
+The receipt freshness section shows which latest swarm/source
 promotion receipts need to be carried into the next substantive swarm PR. It
 does not mutate source artifacts, rerun CI, change branch protection, open or
 close PRs/issues, delete branches, or replace the dedicated validators.
@@ -216,9 +234,11 @@ cargo xtask promotion-body --output target/source-of-truth/promotion-body.md
 By default it resolves the current bounded promotion manifest and uses its
 `pending.swarm_pr_range` as the included-PR receipt list. This avoids silently
 losing PRs when a squash-merge commit has a custom subject without a trailing
-`(#N)` marker. If the manifest has no pending receipts, it falls back to
-inferring PRs from `origin/main..swarm/main` commit subjects like `(#150)` and
-marks the body for completeness review. Run IDs can be supplied when known:
+`(#N)` marker. The generator supplements missing receipts from commit
+subjects and reports additions on stderr. The pending range ends at the
+requested swarm head. It excludes source ancestry and the swarm history of
+the preceding verified overlay. A draft based entirely on commit subjects
+is marked for completeness review. Supply known run IDs with the draft.
 
 ```bash
 cargo xtask promotion-body \
@@ -228,11 +248,12 @@ cargo xtask promotion-body \
   --output target/source-of-truth/promotion-body.md
 ```
 
-After the source promotion has merged, `origin/main..swarm/main` is normally
-empty. When `origin/main` is the promotion merge and its second parent matches
-`swarm/main`, the generator infers included swarm PRs from the merge parents.
-Pass the final source run ID to update the proof section without restating the
-swarm head or included PRs:
+An overlay preserves source ancestry, so the raw Git range
+`origin/main..swarm/main` can still include previously promoted PRs.
+For a proof update immediately after a merge, the generator keeps the batch
+that landed at the requested head and excludes the preceding batch. For a
+legacy direct merge it reads the two parents when source is at that merge.
+Pass the final source run ID before advancing either branch.
 
 ```bash
 cargo xtask promotion-body \
@@ -279,12 +300,20 @@ cargo xtask promote --swarm-sha <exact-swarm-sha> --verify-only
 The command checks shared ancestry and a completed successful
 Shiplog Rust Small Result run for the exact SHA, then creates or fast-forwards
 promote/swarm-current-<sha> on the source remote and writes the existing
-promotion-body contract. Before a non-dry-run execution, it also verifies that
+promotion-body contract. The included-PR list is `pending.swarm_pr_range` plus any
+`(#N)` squash subject merged since the last promoted swarm head that the
+manifest does not list yet; each addition is reported on stderr so the manifest
+can be refreshed. Before a non-dry-run execution, it also verifies that
 source `main` has legacy branch protection or an active repository ruleset
 requiring the exact `reject-routine-bot-pr` Source Automation Guard check.
 Missing protection, malformed protection data, or a missing required guard
 stops the command before it creates an overlay, writes a receipt, pushes a
 branch, or opens/edits a PR.
+
+When legacy protection does not require the guard or returns 404, the
+command checks every page of effective rules for source `main`. A ruleset
+display name alone cannot establish which branches it covers.
+
 `--dry-run` remains read-only and can be used to prepare the deterministic plan
 while that external merge-control setting is pending. The command never merges,
 squashes, tags, publishes, or deploys. Open the generated PR with a regular

@@ -343,7 +343,7 @@ struct SourceBranchProtectionReport {
     repo: String,
     branch: String,
     protection_present: Option<bool>,
-    actual_required_status_checks: Vec<String>,
+    actual_required_status_checks: Option<Vec<String>>,
     strict_required_status_checks: Option<bool>,
     enforce_admins: Option<bool>,
     allow_force_pushes: Option<bool>,
@@ -577,6 +577,7 @@ fn build_report(
         &inspections.local_checkout.status,
         &inspections.remote_queue_hygiene.status,
         &inspections.git_topology.status,
+        &inspections.git_topology.source_ahead_classification,
         inspections.git_topology.swarm_ahead.len(),
         &inspections.remote_branch_hygiene.status,
         &inspections.routed_ci_health.status,
@@ -623,6 +624,7 @@ fn recommended_next_slice_from_statuses(
     local_checkout_status: &str,
     remote_queue_status: &str,
     git_topology_status: &str,
+    source_ahead_classification: &str,
     swarm_ahead_count: usize,
     remote_branch_status: &str,
     routed_ci_status: &str,
@@ -659,6 +661,19 @@ fn recommended_next_slice_from_statuses(
             ],
             claim_boundary: "Queue triage is an inspection and review task, not release execution."
                 .to_string(),
+        };
+    }
+
+    if let Some(action) = source_history_review(source_ahead_classification) {
+        return RecommendedNextSliceReport {
+            status: "review-needed".to_string(),
+            title: "Reconcile source history before promotion".to_string(),
+            reason: format!("source-ahead classification is `{source_ahead_classification}`"),
+            source: "git_topology".to_string(),
+            next_actions: vec![action.to_string()],
+            claim_boundary:
+                "Review the unexplained commits and active transition receipts before proceeding."
+                    .to_string(),
         };
     }
 
@@ -815,15 +830,22 @@ fn inspect_git_topology(
         &["log", "--oneline", &format!("{SWARM_REF}..{SOURCE_REF}")],
         &mut notes,
     );
-    let swarm_ahead_result = git_lines_checked(
-        workspace_root,
-        &["log", "--oneline", &format!("{SOURCE_REF}..{SWARM_REF}")],
-        &mut notes,
-    );
+    let overlays = super::promote::landed_overlays(workspace_root, SOURCE_REF, SWARM_REF)
+        .map_err(|error| notes.push(format!("inspect source overlay checkpoints: {error:#}")))
+        .ok();
+    let range = format!("{SOURCE_REF}..{SWARM_REF}");
+    let mut args = vec!["log", "--oneline", &range];
+    if let Some(latest) = overlays.as_ref().and_then(|values| values.first()) {
+        args.extend(["--not", &latest.swarm_head]);
+    }
+    let swarm_ahead_result = git_lines_checked(workspace_root, &args, &mut notes);
     let source_ahead = source_ahead_result.clone().unwrap_or_default();
     let swarm_ahead = swarm_ahead_result.clone().unwrap_or_default();
-    let (transition_evidence_commits, transition_evidence_available) =
-        source_transition_evidence_commits(workspace_root, &mut notes);
+    let (mut transition_evidence_commits, transition_evidence_available) =
+        source_transition_evidence_commits(workspace_root, SOURCE_REF, &mut notes);
+    if let Some(landed) = &overlays {
+        transition_evidence_commits.extend(landed.iter().map(|overlay| overlay.commit.clone()));
+    }
     let (mut source_ahead_summary, commit_paths_available) = classify_source_ahead_with_git(
         workspace_root,
         &source_ahead,
@@ -869,6 +891,7 @@ fn inspect_git_topology(
     let path_classification = path_classification.unwrap_or_default();
     if source_ahead_result.is_none()
         || swarm_ahead_result.is_none()
+        || overlays.is_none()
         || !commit_paths_available
         || !transition_evidence_available
     {
@@ -908,7 +931,6 @@ fn inspect_git_topology(
         &status,
         product_trees_aligned,
         &source_ahead_summary.classification,
-        &source_ahead_summary.other_commits,
         &swarm_ahead,
     );
 
@@ -2180,281 +2202,71 @@ fn promotion_pr_contract_next_actions(status: &str, failed_checks: &[String]) ->
 }
 
 fn inspect_source_branch_protection(workspace_root: &Path) -> SourceBranchProtectionReport {
-    let mut notes = Vec::new();
-
     if !workspace_root.join(".git").exists() {
-        notes.push(
+        return source_protection_unavailable(vec![
             "not a Git checkout; live source branch protection inspection was skipped".to_string(),
-        );
-        return source_branch_protection_from_parts(
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            notes,
-        );
+        ]);
     }
 
-    let path = format!("repos/{SOURCE_REPO}/branches/{SOURCE_BRANCH}/protection");
-    match Command::new("gh").args(["api", &path]).output() {
-        Ok(output) if output.status.success() => {
-            match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                Ok(value) => source_branch_protection_from_json(value),
-                Err(err) => {
-                    notes.push(format!("gh api {path} returned invalid JSON: {err}"));
-                    source_branch_protection_from_parts(
-                        None,
-                        Vec::new(),
-                        None,
-                        None,
-                        None,
-                        None,
-                        notes,
-                    )
-                }
-            }
+    inspect_source_protection_with(|args| {
+        let output = Command::new("gh")
+            .args(args)
+            .output()
+            .map_err(|err| err.to_string())?;
+        if output.status.success() {
+            return Ok(output.stdout);
         }
-        Ok(output) => {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let detail = if detail.is_empty() {
-                output.status.to_string()
-            } else {
-                detail
-            };
-            let rulesets_path = format!("repos/{SOURCE_REPO}/rulesets");
-            match Command::new("gh").args(["api", &rulesets_path]).output() {
-                Ok(rulesets_output) if rulesets_output.status.success() => {
-                    match serde_json::from_slice::<serde_json::Value>(&rulesets_output.stdout) {
-                        Ok(value) => source_branch_protection_from_rulesets_json(
-                            source_rulesets_with_details(value, &rulesets_path),
-                        ),
-                        Err(err) => source_branch_protection_from_parts(
-                            None,
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
-                            None,
-                            vec![format!(
-                                "gh api {rulesets_path} returned invalid JSON: {err}"
-                            )],
-                        ),
-                    }
-                }
-                Ok(rulesets_output) => {
-                    let rulesets_detail = String::from_utf8_lossy(&rulesets_output.stderr)
-                        .trim()
-                        .to_string();
-                    source_branch_protection_from_error(
-                        &path,
-                        &format!("{detail}; gh api {rulesets_path} failed: {rulesets_detail}"),
-                    )
-                }
-                Err(err) => source_branch_protection_from_error(
-                    &path,
-                    &format!("{detail}; gh api {rulesets_path} failed: {err}"),
-                ),
-            }
-        }
-        Err(err) => {
-            notes.push(format!("gh api {path} failed: {err}"));
-            source_branch_protection_from_parts(None, Vec::new(), None, None, None, None, notes)
-        }
-    }
-}
-
-fn source_branch_protection_from_error(path: &str, detail: &str) -> SourceBranchProtectionReport {
-    if detail.contains("Branch not protected") || detail.contains("HTTP 404") {
-        source_branch_protection_from_parts(
-            Some(false),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            vec![format!(
-                "gh api {path} reports that the source branch is not protected"
-            )],
-        )
-    } else {
-        source_branch_protection_from_parts(
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            vec![format!("gh api {path} failed: {detail}")],
-        )
-    }
-}
-
-fn source_branch_protection_from_json(value: serde_json::Value) -> SourceBranchProtectionReport {
-    let actual_required_status_checks = value
-        .pointer("/required_status_checks/contexts")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if detail.is_empty() {
+            output.status.to_string()
+        } else {
+            detail
         })
-        .unwrap_or_default();
-    let strict_required_status_checks = value
-        .pointer("/required_status_checks/strict")
-        .and_then(serde_json::Value::as_bool);
-    let enforce_admins = value
-        .pointer("/enforce_admins/enabled")
-        .and_then(serde_json::Value::as_bool);
-    let allow_force_pushes = value
-        .pointer("/allow_force_pushes/enabled")
-        .and_then(serde_json::Value::as_bool);
-    let allow_deletions = value
-        .pointer("/allow_deletions/enabled")
-        .and_then(serde_json::Value::as_bool);
-
-    source_branch_protection_from_parts(
-        Some(true),
-        actual_required_status_checks,
-        strict_required_status_checks,
-        enforce_admins,
-        allow_force_pushes,
-        allow_deletions,
-        Vec::new(),
-    )
+    })
 }
 
-fn source_rulesets_with_details(value: serde_json::Value, list_path: &str) -> serde_json::Value {
-    let Some(ruleset) = value.as_array().and_then(|rulesets| {
-        rulesets.iter().find(|ruleset| {
-            ruleset.get("name").and_then(serde_json::Value::as_str) == Some(SOURCE_BRANCH)
-                && ruleset.get("target").and_then(serde_json::Value::as_str) == Some("branch")
-                && ruleset
-                    .get("enforcement")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("active")
-        })
-    }) else {
-        return value;
-    };
-    if ruleset
-        .get("rules")
-        .and_then(serde_json::Value::as_array)
-        .is_some()
-    {
-        return value;
-    }
-    let Some(id) = ruleset.get("id").and_then(serde_json::Value::as_i64) else {
-        return value;
-    };
-    let detail_path = format!("{list_path}/{id}");
-    let Ok(output) = Command::new("gh").args(["api", &detail_path]).output() else {
-        return value;
-    };
-    if !output.status.success() {
-        return value;
-    }
-    let Ok(detail) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return value;
-    };
-    serde_json::Value::Array(vec![detail])
+fn source_protection_unavailable(notes: Vec<String>) -> SourceBranchProtectionReport {
+    source_branch_protection_from_parts(None, Vec::new(), None, None, None, None, notes)
 }
 
-fn source_branch_protection_from_rulesets_json(
-    value: serde_json::Value,
+fn inspect_source_protection_with(
+    gh: impl Fn(&[&str]) -> Result<Vec<u8>, String>,
 ) -> SourceBranchProtectionReport {
-    let Some(rulesets) = value.as_array() else {
-        return source_branch_protection_from_parts(
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            vec!["source rulesets response was not an array".to_string()],
-        );
-    };
+    use super::source_merge_control::{LegacyProtection, active_rules, legacy_protection};
 
-    let Some(ruleset) = rulesets.iter().find(|ruleset| {
-        ruleset.get("name").and_then(serde_json::Value::as_str) == Some(SOURCE_BRANCH)
-            && ruleset.get("target").and_then(serde_json::Value::as_str) == Some("branch")
-            && ruleset
-                .get("enforcement")
-                .and_then(serde_json::Value::as_str)
-                == Some("active")
-    }) else {
-        return source_branch_protection_from_parts(
-            Some(false),
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            vec!["no active source main repository ruleset was found".to_string()],
-        );
+    let read = |args: &[&str]| gh(args).map_err(anyhow::Error::msg);
+    let (present, protection, notes) = match legacy_protection(read) {
+        Err(err) => return source_protection_unavailable(vec![format!("{err:#}")]),
+        Ok(LegacyProtection::Present(protection)) => (true, protection, Vec::new()),
+        Ok(LegacyProtection::Absent(note)) => {
+            let mut notes = vec![note];
+            let rules = match active_rules(read) {
+                Ok(rules) => rules,
+                Err(err) => {
+                    notes.push(format!("{err:#}"));
+                    return source_protection_unavailable(notes);
+                }
+            };
+            let present = !rules.ids.is_empty();
+            notes.push(if present {
+                format!(
+                    "active ruleset IDs applying to {SOURCE_BRANCH}: {:?}",
+                    rules.ids
+                )
+            } else {
+                format!("no active rules apply to {SOURCE_BRANCH}")
+            });
+            (present, rules.protection, notes)
+        }
     };
-
-    let required_status_checks = ruleset
-        .get("rules")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|rule| {
-            rule.get("type").and_then(serde_json::Value::as_str) == Some("required_status_checks")
-        })
-        .flat_map(|rule| {
-            rule.pointer("/parameters/required_status_checks")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter_map(|check| {
-            check
-                .get("context")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .collect::<Vec<_>>();
-    let strict_required_status_checks = ruleset
-        .get("rules")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|rule| {
-            rule.get("type").and_then(serde_json::Value::as_str) == Some("required_status_checks")
-        })
-        .and_then(|rule| {
-            rule.pointer("/parameters/strict_required_status_checks_policy")
-                .and_then(serde_json::Value::as_bool)
-        });
-    let has_rule = |kind: &str| {
-        ruleset
-            .get("rules")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|rules| {
-                rules
-                    .iter()
-                    .any(|rule| rule.get("type").and_then(serde_json::Value::as_str) == Some(kind))
-            })
-    };
-
     source_branch_protection_from_parts(
-        Some(true),
-        required_status_checks,
-        strict_required_status_checks,
-        None,
-        Some(!has_rule("non_fast_forward")),
-        Some(!has_rule("deletion")),
-        vec![format!(
-            "source uses active repository ruleset `{}` rather than the legacy branch-protection endpoint",
-            ruleset
-                .get("id")
-                .and_then(serde_json::Value::as_i64)
-                .map_or_else(|| "main".to_string(), |id| id.to_string())
-        )],
+        Some(present),
+        protection.checks.into_iter().collect(),
+        protection.strict,
+        protection.enforce_admins,
+        protection.allow_force_pushes,
+        protection.allow_deletions,
+        notes,
     )
 }
 
@@ -2483,7 +2295,7 @@ fn source_branch_protection_from_parts(
                 .to_string(),
         ],
         _ => vec![format!(
-            "Verify live source branch protection with `gh api repos/{SOURCE_REPO}/branches/{SOURCE_BRANCH}/protection`."
+            "Verify legacy protection with `gh api repos/{SOURCE_REPO}/branches/{SOURCE_BRANCH}/protection` and active rules with `gh api repos/{SOURCE_REPO}/rules/branches/{SOURCE_BRANCH} --paginate --slurp`."
         )],
     };
 
@@ -2492,7 +2304,7 @@ fn source_branch_protection_from_parts(
         repo: SOURCE_REPO.to_string(),
         branch: SOURCE_BRANCH.to_string(),
         protection_present,
-        actual_required_status_checks,
+        actual_required_status_checks: protection_present.map(|_| actual_required_status_checks),
         strict_required_status_checks,
         enforce_admins,
         allow_force_pushes,
@@ -3095,6 +2907,7 @@ fn classify_source_ahead_with_git(
 
 fn source_transition_evidence_commits(
     workspace_root: &Path,
+    source_ref: &str,
     notes: &mut Vec<String>,
 ) -> (BTreeSet<String>, bool) {
     let Some(state) = (match crate::tasks::promotion_state::load_optional(workspace_root) {
@@ -3112,23 +2925,47 @@ fn source_transition_evidence_commits(
 
     let mut commits = BTreeSet::new();
     let mut available = true;
-    for source_merge_sha in active_transition_source_merge_shas(&state.transition) {
-        match git_lines_checked(workspace_root, &["rev-list", source_merge_sha], notes) {
-            Some(history) => commits.extend(history),
+    // Several path decisions can share one merge. Only a live receipt can
+    // explain the commits introduced by that merge, never its source history.
+    let active = state
+        .transition
+        .iter()
+        .filter(|transition| transition.consumed_by.is_empty())
+        .map(|transition| transition.source_merge_sha.as_str())
+        .collect::<BTreeSet<_>>();
+    for sha in active {
+        match transition_commit_range(workspace_root, source_ref, sha, notes) {
+            Some(introduced) => commits.extend(introduced),
             None => available = false,
         }
     }
     (commits, available)
 }
 
-fn active_transition_source_merge_shas(
-    transitions: &[crate::tasks::promotion_state::Transition],
-) -> Vec<&str> {
-    transitions
-        .iter()
-        .filter(|transition| transition.consumed_by.is_empty())
-        .map(|transition| transition.source_merge_sha.as_str())
-        .collect()
+fn transition_commit_range(
+    root: &Path,
+    source_ref: &str,
+    sha: &str,
+    notes: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let base = git_line(root, &["merge-base", sha, source_ref], notes)?;
+    if !base.eq_ignore_ascii_case(sha) {
+        notes.push(format!(
+            "transition {sha} is not reachable from {source_ref}"
+        ));
+        return None;
+    }
+    let entry = git_line(root, &["rev-list", "--no-walk", "--parents", sha], notes)?;
+    let mut fields = entry.split_whitespace();
+    let commit = fields.next()?;
+    match (fields.next(), fields.next()) {
+        (Some(first_parent), Some(_)) => git_lines_checked(
+            root,
+            &["rev-list", &format!("{first_parent}..{commit}")],
+            notes,
+        ),
+        _ => Some(vec![commit.to_string()]),
+    }
 }
 
 #[cfg(test)]
@@ -3226,22 +3063,29 @@ fn is_source_promotion_merge(commit: &str) -> bool {
         || subject.starts_with("merge(swarm): promote shiplog-swarm through ")
 }
 
+fn source_history_review(classification: &str) -> Option<&'static str> {
+    match classification {
+        "non-promotion" | "mixed" => Some(
+            "Pause promotion cadence and reconcile source-only non-promotion commits before new swarm work lands.",
+        ),
+        "unavailable" => Some(
+            "Pause promotion and verify both Git refs and active transition receipts before rerunning `cargo xtask repo-contract-report`.",
+        ),
+        _ => None,
+    }
+}
+
 fn topology_next_actions(
     status: &str,
     trees_aligned: Option<bool>,
     source_ahead_classification: &str,
-    source_ahead_other_commits: &[String],
     swarm_ahead: &[String],
 ) -> Vec<String> {
-    let mut actions = Vec::new();
-
-    if !source_ahead_other_commits.is_empty() {
-        actions.push(
-            "Pause promotion cadence and reconcile source-only non-promotion commits before new swarm work lands."
-                .to_string(),
-        );
+    if let Some(action) = source_history_review(source_ahead_classification) {
+        return vec![action.to_string()];
     }
 
+    let mut actions = Vec::new();
     if !swarm_ahead.is_empty() {
         actions.push(
             "Open a source promotion PR from `swarm/main` and merge it with a regular merge commit after checks pass."
@@ -4480,11 +4324,12 @@ fn render_markdown(report: &RepoContractReport) -> String {
     push_row(
         &mut out,
         "Actual required checks",
-        &join_or_dash(
-            &report
-                .source_branch_protection
-                .actual_required_status_checks,
-        ),
+        &report
+            .source_branch_protection
+            .actual_required_status_checks
+            .as_deref()
+            .map(join_or_dash)
+            .unwrap_or_else(|| "unavailable".to_string()),
     );
     push_row(
         &mut out,
@@ -5006,6 +4851,7 @@ receipts = [
             "clean",
             "clean",
             "tree-aligned",
+            "none",
             2,
             "clean",
             "green",
@@ -5040,6 +4886,7 @@ receipts = [
             "clean",
             "clean",
             "tree-aligned",
+            "none",
             0,
             "clean",
             "green",
@@ -5430,119 +5277,192 @@ Merge this PR with a regular merge commit; do not squash.
     }
 
     #[test]
-    fn source_branch_protection_reports_present_contract_without_claiming_alignment() {
-        let report = source_branch_protection_from_json(serde_json::json!({
+    fn source_branch_protection_reports_present_contract_without_claiming_alignment() -> Result<()>
+    {
+        let legacy = br#"{
             "required_status_checks": {
                 "contexts": ["Shiplog Rust Small Result"],
+                "checks": [{"context":"Shiplog Rust Small Result","app_id":42}],
                 "strict": true
             },
             "enforce_admins": { "enabled": false },
             "allow_force_pushes": { "enabled": false },
             "allow_deletions": { "enabled": false }
-        }));
+        }"#;
+        let report = inspect_source_protection_with(|args| match args {
+            [
+                "api",
+                "repos/EffortlessMetrics/shiplog/branches/main/protection",
+            ] => Ok(legacy.to_vec()),
+            _ => Err("unexpected API call".to_string()),
+        });
 
-        assert_eq!(report.status, "protected");
-        assert_eq!(report.protection_present, Some(true));
-        assert_eq!(
-            report.actual_required_status_checks,
-            vec!["Shiplog Rust Small Result"]
+        anyhow::ensure!(report.status == "protected");
+        anyhow::ensure!(report.protection_present == Some(true));
+        anyhow::ensure!(
+            report.actual_required_status_checks
+                == Some(vec!["Shiplog Rust Small Result".to_string()])
         );
-        assert_eq!(report.strict_required_status_checks, Some(true));
-        assert!(
+        anyhow::ensure!(report.strict_required_status_checks == Some(true));
+        anyhow::ensure!(
             report
                 .next_actions
                 .iter()
                 .any(|action| action.contains("required-check set"))
         );
+        Ok(())
     }
 
     #[test]
-    fn source_ruleset_reports_required_guard_and_protection_shape() {
-        let report = source_branch_protection_from_rulesets_json(serde_json::json!([{
-            "id": 12681248,
-            "name": "main",
-            "target": "branch",
-            "enforcement": "active",
-            "rules": [
-                { "type": "deletion" },
-                { "type": "non_fast_forward" },
-                {
-                    "type": "required_status_checks",
-                    "parameters": {
-                        "strict_required_status_checks_policy": false,
-                        "required_status_checks": [
-                            { "context": "reject-routine-bot-pr" }
-                        ]
-                    }
-                }
-            ]
-        }]));
-
-        assert_eq!(report.status, "protected");
-        assert_eq!(report.protection_present, Some(true));
-        assert_eq!(
-            report.actual_required_status_checks,
-            vec!["reject-routine-bot-pr"]
-        );
-        assert_eq!(report.allow_force_pushes, Some(false));
-        assert_eq!(report.allow_deletions, Some(false));
-        assert!(report.notes.iter().any(|note| note.contains("ruleset")));
+    fn source_branch_protection_malformed_legacy_settings_are_unavailable() -> Result<()> {
+        for data in [
+            "{}",
+            "[]",
+            r#"{"required_status_checks":{"contexts":[false]}}"#,
+        ] {
+            let report = inspect_source_protection_with(|_| Ok(data.as_bytes().to_vec()));
+            anyhow::ensure!(report.status == "unavailable");
+            anyhow::ensure!(report.protection_present.is_none());
+            anyhow::ensure!(report.actual_required_status_checks.is_none());
+        }
+        Ok(())
     }
 
     #[test]
-    fn source_ruleset_without_active_main_is_unprotected() {
-        let report = source_branch_protection_from_rulesets_json(serde_json::json!([
-            {
-                "id": 12681248,
-                "name": "main",
-                "target": "branch",
-                "enforcement": "disabled",
-                "rules": []
-            }
-        ]));
-
-        assert_eq!(report.status, "unprotected");
-        assert_eq!(report.protection_present, Some(false));
-    }
-
-    #[test]
-    fn source_branch_protection_classifies_github_404_as_unprotected() {
-        let report = source_branch_protection_from_error(
-            "repos/EffortlessMetrics/shiplog/branches/main/protection",
-            "gh: Branch not protected (HTTP 404)",
-        );
-
-        assert_eq!(report.status, "unprotected");
-        assert_eq!(report.protection_present, Some(false));
-        assert!(
-            report
-                .notes
-                .iter()
-                .any(|note| note.contains("not protected"))
-        );
-        assert!(
-            report
-                .next_actions
-                .iter()
-                .any(|action| action.contains("Configure the source"))
-        );
-    }
-
-    #[test]
-    fn source_branch_protection_keeps_other_api_failures_unavailable() {
-        let report = source_branch_protection_from_error(
-            "repos/EffortlessMetrics/shiplog/branches/main/protection",
+    fn source_branch_protection_denied_legacy_read_cannot_prove_absence() -> Result<()> {
+        for detail in [
+            "gh: Forbidden (HTTP 403)",
             "authentication required",
+            "gh: Branch not protected (HTTP 503)",
+        ] {
+            let report = source_protection_fixture(detail, Ok("[[]]"));
+            anyhow::ensure!(report.status == "unavailable", "{report:?}");
+            anyhow::ensure!(report.protection_present.is_none());
+            anyhow::ensure!(report.actual_required_status_checks.is_none());
+            anyhow::ensure!(report.notes.iter().any(|note| note.contains(detail)));
+        }
+        Ok(())
+    }
+
+    fn source_protection_fixture(
+        legacy: &str,
+        rules: Result<&str, &str>,
+    ) -> SourceBranchProtectionReport {
+        inspect_source_protection_with(|args| match args {
+            [
+                "api",
+                "repos/EffortlessMetrics/shiplog/branches/main/protection",
+            ] => Err(legacy.to_owned()),
+            [
+                "api",
+                "repos/EffortlessMetrics/shiplog/rules/branches/main",
+                "--paginate",
+                "--slurp",
+            ] => rules
+                .map(|body| body.as_bytes().to_vec())
+                .map_err(str::to_owned),
+            _ => Err("unexpected API call".to_string()),
+        })
+    }
+
+    #[test]
+    fn source_ruleset_failed_read_cannot_prove_absence_after_legacy_404() -> Result<()> {
+        let report =
+            source_protection_fixture("gh: Branch not protected (HTTP 404)", Err("HTTP 403"));
+        anyhow::ensure!(report.status == "unavailable", "{report:?}");
+        anyhow::ensure!(report.protection_present.is_none());
+        anyhow::ensure!(report.notes.iter().any(|note| note.contains("HTTP 403")));
+        anyhow::ensure!(report.notes.iter().any(|note| note.contains("HTTP 404")));
+        Ok(())
+    }
+
+    #[test]
+    fn source_ruleset_incomplete_details_never_imply_enforcement() -> Result<()> {
+        for details in [
+            "[]",
+            r#"[{"name":"main","target":"branch","enforcement":"active"}]"#,
+            r#"[[{"type":"required_status_checks","ruleset_id":42}]]"#,
+            r#"[[{"type":"deletion","ruleset_id":42}],null]"#,
+            "not-json",
+        ] {
+            let report =
+                source_protection_fixture("gh: Branch not protected (HTTP 404)", Ok(details));
+            anyhow::ensure!(report.status == "unavailable", "{report:?}");
+            anyhow::ensure!(report.allow_force_pushes.is_none());
+            anyhow::ensure!(report.actual_required_status_checks.is_none());
+            anyhow::ensure!(report.allow_deletions.is_none());
+            anyhow::ensure!(report.strict_required_status_checks.is_none());
+            anyhow::ensure!(
+                report
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("rules/branches/main"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_ruleset_reports_required_guard_and_protection_shape_across_pages() -> Result<()> {
+        let report = source_protection_fixture(
+            "gh: Branch not protected (HTTP 404)",
+            Ok(r#"[
+            [
+                { "ruleset_id": 12681248, "type": "deletion" },
+                { "ruleset_id": 12681248, "type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": false,
+                    "required_status_checks": [{ "context": "reject-routine-bot-pr" }]
+                }}
+            ],
+            [
+                { "ruleset_id": 42, "type": "non_fast_forward" },
+                { "ruleset_id": 42, "type": "pull_request" },
+                { "ruleset_id": 42, "type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": true,
+                    "required_status_checks": [{ "context": "another" }, { "context": "reject-routine-bot-pr" }]
+                }}
+            ]
+        ]"#),
         );
 
-        assert_eq!(report.status, "unavailable");
-        assert_eq!(report.protection_present, None);
-        assert!(
+        anyhow::ensure!(report.status == "protected", "{report:?}");
+        anyhow::ensure!(report.protection_present == Some(true));
+        anyhow::ensure!(
+            report.actual_required_status_checks
+                == Some(vec![
+                    "another".to_string(),
+                    "reject-routine-bot-pr".to_string()
+                ])
+        );
+        anyhow::ensure!(report.strict_required_status_checks == Some(true));
+        anyhow::ensure!(report.allow_force_pushes == Some(false));
+        anyhow::ensure!(report.allow_deletions == Some(false));
+        anyhow::ensure!(
             report
                 .notes
                 .iter()
-                .any(|note| note.contains("authentication"))
+                .any(|note| note.contains("12681248") && note.contains("42"))
         );
+        anyhow::ensure!(report.notes.iter().any(|note| note.contains("HTTP 404")));
+        Ok(())
+    }
+
+    #[test]
+    fn source_branch_protection_requires_both_legacy_absence_and_complete_empty_rules() -> Result<()>
+    {
+        for detail in ["gh: Not Found (HTTP 404)", "gh: Branch not protected"] {
+            let report = source_protection_fixture(detail, Ok("[[]]"));
+            anyhow::ensure!(report.status == "unprotected", "{report:?}");
+            anyhow::ensure!(report.protection_present == Some(false));
+            anyhow::ensure!(report.actual_required_status_checks == Some(vec![]));
+            anyhow::ensure!(
+                report
+                    .next_actions
+                    .iter()
+                    .any(|action| action.contains("Configure the source"))
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -5660,40 +5580,236 @@ Merge this PR with a regular merge commit; do not squash.
     }
 
     #[test]
-    fn consumed_transition_receipts_do_not_suppress_source_drift() {
-        let transitions = vec![
-            crate::tasks::promotion_state::Transition {
-                source_pr: "EffortlessMetrics/shiplog#666".to_string(),
-                source_merge_sha: "consumed-source".to_string(),
-                source_target: String::new(),
-                swarm_target: String::new(),
-                consumed_by: "EffortlessMetrics/shiplog#682".to_string(),
-                swarm_merge_sha: std::collections::BTreeMap::new(),
-                path: Vec::new(),
-            },
-            crate::tasks::promotion_state::Transition {
-                source_pr: "EffortlessMetrics/shiplog#682".to_string(),
-                source_merge_sha: "active-source".to_string(),
-                source_target: String::new(),
-                swarm_target: String::new(),
-                consumed_by: String::new(),
-                swarm_merge_sha: std::collections::BTreeMap::new(),
-                path: Vec::new(),
-            },
-        ];
-        let evidence = active_transition_source_merge_shas(&transitions);
-        let consumed_commit = "consumed-source source history".to_string();
-        let unexplained = "abc1234 chore: unreviewed source change".to_string();
-        let commits = vec![consumed_commit.clone(), unexplained.clone()];
-
-        let summary = classify_source_ahead_by(
-            &commits,
-            |_| false,
-            |commit| evidence.iter().any(|sha| commit.starts_with(sha)),
+    fn overlay_checkpoint_excludes_the_landed_batch_without_authorizing_ancestors() -> Result<()> {
+        let dir = git_fixture()?;
+        let root = dir.path();
+        let base = git_output(root, &["rev-parse", "HEAD"])?;
+        let commit = |tree: &str, parent: &str, message: &str| {
+            git_output(root, &["commit-tree", tree, "-p", parent, "-m", message])
+        };
+        let tree = "HEAD^{tree}";
+        let landed = commit(tree, &base, "before checkpoint (#11)")?;
+        let pending = commit(tree, &landed, "after checkpoint (#12)")?;
+        let parent = commit(tree, &base, "unexplained on source")?;
+        let overlay = commit(
+            tree,
+            &parent,
+            &format!(
+                "chore(promote): overlay source with swarm {landed}\n\nShiplog-Source-Head: {parent}\nShiplog-Swarm-Head: {landed}"
+            ),
+        )?;
+        let merge = |second: &str| {
+            git_output(
+                root,
+                &[
+                    "commit-tree",
+                    tree,
+                    "-p",
+                    &parent,
+                    "-p",
+                    second,
+                    "-m",
+                    "Merge pull request #13 from EffortlessMetrics/promote/swarm-current-abc",
+                ],
+            )
+        };
+        let landed_merge = merge(&overlay)?;
+        let set_source =
+            |sha: &str| git_output(root, &["update-ref", "refs/remotes/origin/main", sha]);
+        let set_swarm =
+            |sha: &str| git_output(root, &["update-ref", "refs/remotes/swarm/main", sha]);
+        let draft = || {
+            super::super::promotion_body::render(
+                &super::super::promotion_body::PromotionBodyInputs {
+                    workspace_root: root.to_path_buf(),
+                    source_ref: "origin/main".to_owned(),
+                    swarm_ref: "swarm/main".to_owned(),
+                    swarm_head: None,
+                    included_swarm_prs: Vec::new(),
+                    current_pending_swarm_prs: vec!["#12".to_owned()],
+                    swarm_pr_run: None,
+                    swarm_main_run: None,
+                    source_pr_run: None,
+                    source_post_merge_run: None,
+                    output: root.join("unused.md"),
+                },
+            )
+        };
+        set_source(&landed_merge)?;
+        set_swarm(&pending)?;
+        let body = draft()?;
+        anyhow::ensure!(
+            body.contains("shiplog-swarm#12") && !body.contains("shiplog-swarm#11"),
+            "already promoted PR was included: {body}"
         );
+        let display = |sha: &str| git_output(root, &["log", "-1", "--oneline", sha]);
+        let report = inspect_git_topology(root, &[]);
+        anyhow::ensure!(
+            report.swarm_ahead == [display(&pending)?],
+            "{:?}",
+            report.swarm_ahead
+        );
+        anyhow::ensure!(report.source_ahead_other_commits == [display(&parent)?]);
+        anyhow::ensure!(report.source_ahead_transition_evidence_commits == [display(&overlay)?]);
+        anyhow::ensure!(report.source_ahead_classification == "mixed");
 
-        assert!(summary.transition_evidence_commits.is_empty());
-        assert_eq!(summary.other_commits, commits);
+        set_swarm(&landed)?;
+        let report = inspect_git_topology(root, &[]);
+        anyhow::ensure!(report.swarm_ahead.is_empty());
+        // Once the next batch lands, the body still needs that batch to
+        // update source proof. It must never pull the older one back in.
+        set_swarm(&pending)?;
+        let next = commit(
+            tree,
+            &landed_merge,
+            &format!(
+                "overlay\n\nShiplog-Source-Head: {landed_merge}\nShiplog-Swarm-Head: {pending}"
+            ),
+        )?;
+        let next_merge = git_output(
+            root,
+            &[
+                "commit-tree",
+                tree,
+                "-p",
+                &landed_merge,
+                "-p",
+                &next,
+                "-m",
+                "Merge pull request #14 from EffortlessMetrics/promote/swarm-current-def",
+            ],
+        )?;
+        set_source(&next_merge)?;
+        let body = draft()?;
+        anyhow::ensure!(body.contains("shiplog-swarm#12") && !body.contains("shiplog-swarm#11"));
+        let report = inspect_git_topology(root, &[]);
+        anyhow::ensure!(report.swarm_ahead.is_empty());
+        anyhow::ensure!(report.source_ahead_other_commits == [display(&parent)?]);
+
+        let bad = commit(
+            tree,
+            &base,
+            &format!(
+                "copied trailers\n\nShiplog-Source-Head: {parent}\nShiplog-Swarm-Head: {landed}"
+            ),
+        )?;
+        set_source(&merge(&bad)?)?;
+        let rejected = inspect_git_topology(root, &[]);
+        anyhow::ensure!(rejected.source_ahead_classification == "unavailable");
+        anyhow::ensure!(draft().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn git_fixture_only_credits_commits_introduced_by_active_transitions() -> Result<()> {
+        let dir = git_fixture()?;
+        let root = dir.path();
+        let base = git_output(root, &["rev-parse", "HEAD"])?;
+        git_output(root, &["update-ref", "refs/remotes/swarm/main", &base])?;
+        // Identical trees: the only signal of source drift is the history itself.
+        let commit = |parent: &str, subject: &str| {
+            git_output(
+                root,
+                &["commit-tree", "HEAD^{tree}", "-p", parent, "-m", subject],
+            )
+        };
+        let consumed = commit(&base, "consumed transition")?;
+        let unrelated = commit(&consumed, "unexplained source change")?;
+        let side = commit(&unrelated, "transition branch")?;
+        let merge = git_output(
+            root,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                &unrelated,
+                "-p",
+                &side,
+                "-m",
+                "recorded merge",
+            ],
+        )?;
+        git_output(root, &["update-ref", "refs/remotes/origin/main", &merge])?;
+        let display = |sha: &str| git_output(root, &["log", "-1", "--oneline", sha]);
+        let expected_other = [display(&unrelated)?, display(&consumed)?];
+
+        for (active, expected) in [
+            (&merge, vec![display(&merge)?, display(&side)?]),
+            (&side, vec![display(&side)?]),
+        ] {
+            write_transition_manifest(root, &base, &consumed, active)?;
+            let report = inspect_git_topology(root, &[]);
+            anyhow::ensure!(report.trees_aligned == Some(true));
+            anyhow::ensure!(report.notes.is_empty(), "{:?}", report.notes);
+            anyhow::ensure!(
+                report.source_ahead_transition_evidence_commits == expected,
+                "unexpected transition coverage: {:?}",
+                report.source_ahead_transition_evidence_commits
+            );
+            let mut other = expected_other.to_vec();
+            if active == &side {
+                other.insert(0, display(&merge)?);
+            }
+            anyhow::ensure!(report.source_ahead_other_commits == other);
+            anyhow::ensure!(report.source_ahead_classification == "non-promotion");
+            anyhow::ensure!(
+                report
+                    .next_actions
+                    .iter()
+                    .any(|action| action.contains("Pause promotion"))
+            );
+        }
+
+        let detached = commit(&unrelated, "outside source history")?;
+        for invalid in ["f".repeat(40), detached] {
+            write_transition_manifest(root, &base, &consumed, &invalid)?;
+            let report = inspect_git_topology(root, &[]);
+            anyhow::ensure!(report.source_ahead_classification == "unavailable");
+            anyhow::ensure!(report.source_ahead_transition_evidence_commits.is_empty());
+            anyhow::ensure!(report.notes.iter().any(|note| note.contains(&invalid)));
+        }
+        Ok(())
+    }
+
+    fn write_transition_manifest(
+        root: &Path,
+        base: &str,
+        consumed: &str,
+        active: &str,
+    ) -> Result<()> {
+        let manifest = root.join(crate::tasks::promotion_state::MANIFEST_REL);
+        fs::create_dir_all(manifest.parent().context("manifest directory")?)?;
+        fs::write(
+            manifest,
+            format!(
+                r#"
+schema_version = 1
+[latest_promotion]
+status = "completed"
+source_promotion_pr = "EffortlessMetrics/shiplog#10"
+promoted_swarm_head = "{base}"
+[pending]
+
+[[transition]]
+source_pr = "EffortlessMetrics/shiplog#9"
+source_merge_sha = "{consumed}"
+consumed_by = "EffortlessMetrics/shiplog#10"
+[[transition.path]]
+path = "README.md"
+disposition = "missing_in_swarm"
+
+[[transition]]
+source_pr = "EffortlessMetrics/shiplog#11"
+source_merge_sha = "{active}"
+source_target = "{active}"
+swarm_target = "{base}"
+[[transition.path]]
+path = "README.md"
+disposition = "missing_in_swarm"
+"#
+            ),
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -5777,84 +5893,71 @@ Merge this PR with a regular merge commit; do not squash.
     }
 
     #[test]
-    fn git_fixture_classifies_source_only_direction_without_hiding_swarm_product_work() {
-        let dir = git_fixture();
-        write(&dir.path().join(".github/dependabot.yml"), "version: 2\n");
-        git_ok(dir.path(), &["add", ".github/dependabot.yml"]);
-        git_ok(dir.path(), &["commit", "-m", "chore: source governance"]);
-        git_ok(
-            dir.path(),
-            &["update-ref", "refs/remotes/origin/main", "HEAD"],
-        );
-        let base = git_output(dir.path(), &["rev-parse", "HEAD^"]);
-        git_ok(dir.path(), &["checkout", "-b", "swarm", &base]);
-        write(&dir.path().join("Cargo.lock"), "version = 4\n");
-        git_ok(dir.path(), &["add", "Cargo.lock"]);
-        git_ok(dir.path(), &["commit", "-m", "deps: swarm product work"]);
-        git_ok(
-            dir.path(),
-            &["update-ref", "refs/remotes/swarm/main", "HEAD"],
-        );
+    fn git_fixture_classifies_source_only_direction_without_hiding_swarm_product_work() -> Result<()>
+    {
+        let dir = git_fixture()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join(".github"))?;
+        fs::write(root.join(".github/dependabot.yml"), "version: 2\n")?;
+        git_output(root, &["add", ".github/dependabot.yml"])?;
+        git_output(root, &["commit", "-m", "chore: source governance"])?;
+        git_output(root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        git_output(root, &["checkout", "-b", "swarm", "HEAD^"])?;
+        fs::write(root.join("Cargo.lock"), "version = 4\n")?;
+        git_output(root, &["add", "Cargo.lock"])?;
+        git_output(root, &["commit", "-m", "deps: swarm product work"])?;
+        git_output(root, &["update-ref", "refs/remotes/swarm/main", "HEAD"])?;
 
         let policy = vec![source_only_entry(".github/dependabot.yml", "2027-01-01")];
-        let report = inspect_git_topology(dir.path(), &policy);
+        let report = inspect_git_topology(root, &policy);
 
-        assert_eq!(report.product_trees_aligned, Some(false));
-        assert_eq!(
-            report.approved_source_only_differences,
-            vec![".github/dependabot.yml"]
-        );
-        assert_eq!(report.product_drift_paths, vec!["Cargo.lock"]);
+        anyhow::ensure!(report.product_trees_aligned == Some(false));
+        anyhow::ensure!(report.approved_source_only_differences == [".github/dependabot.yml"]);
+        anyhow::ensure!(report.product_drift_paths == ["Cargo.lock"]);
+        Ok(())
     }
 
     #[test]
-    fn git_path_enumeration_failure_makes_topology_unavailable() {
-        let dir = git_fixture();
-        git_ok(
+    fn git_path_enumeration_failure_makes_topology_unavailable() -> Result<()> {
+        let dir = git_fixture()?;
+        git_output(
             dir.path(),
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
-        );
+        )?;
 
         let report = inspect_git_topology(dir.path(), &[]);
 
-        assert_eq!(report.status, "unavailable");
-        assert_eq!(report.product_trees_aligned, None);
-        assert!(report.notes.iter().any(|note| note.contains("swarm/main")));
+        anyhow::ensure!(report.status == "unavailable");
+        anyhow::ensure!(report.product_trees_aligned.is_none());
+        anyhow::ensure!(report.notes.iter().any(|note| note.contains("swarm/main")));
+        Ok(())
     }
 
-    fn git_fixture() -> tempfile::TempDir {
-        let dir = tempdir().expect("tempdir");
-        git_ok(dir.path(), &["init"]);
-        git_ok(dir.path(), &["config", "user.email", "test@example.com"]);
-        git_ok(dir.path(), &["config", "user.name", "Test"]);
-        write(&dir.path().join("README.md"), "fixture\n");
-        git_ok(dir.path(), &["add", "README.md"]);
-        git_ok(dir.path(), &["commit", "-m", "fixture base"]);
-        dir
+    fn git_fixture() -> Result<tempfile::TempDir> {
+        let dir = tempdir()?;
+        git_output(dir.path(), &["init"])?;
+        git_output(dir.path(), &["config", "user.email", "test@example.com"])?;
+        git_output(dir.path(), &["config", "user.name", "Test"])?;
+        git_output(dir.path(), &["config", "commit.gpgsign", "false"])?;
+        fs::write(dir.path().join("README.md"), "fixture\n")?;
+        git_output(dir.path(), &["add", "README.md"])?;
+        git_output(dir.path(), &["commit", "-m", "fixture base"])?;
+        Ok(dir)
     }
 
-    fn git_ok(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .status()
-            .expect("run fixture git");
-        assert!(status.success(), "git {} failed", args.join(" "));
-    }
-
-    fn git_output(root: &Path, args: &[&str]) -> String {
+    fn git_output(root: &Path, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
             .arg("-C")
             .arg(root)
             .args(args)
-            .output()
-            .expect("run fixture git");
-        assert!(output.status.success(), "git {} failed", args.join(" "));
-        String::from_utf8(output.stdout)
-            .expect("git output utf-8")
-            .trim()
-            .to_string()
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
     }
 
     fn source_only_entry(path: &str, review_after: &str) -> SourceOnlyPathEntry {
@@ -5871,7 +5974,7 @@ Merge this PR with a regular merge commit; do not squash.
     #[test]
     fn next_actions_continue_when_tree_aligned_after_promotions() {
         let actions =
-            topology_next_actions("tree-aligned", Some(true), "promotion-merge-only", &[], &[]);
+            topology_next_actions("tree-aligned", Some(true), "promotion-merge-only", &[]);
 
         assert_eq!(
             actions,
@@ -5893,8 +5996,7 @@ Merge this PR with a regular merge commit; do not squash.
                 "Continue normal development in `EffortlessMetrics/shiplog-swarm`; source-only differences are approved governance.",
             ),
         ] {
-            let actions =
-                topology_next_actions("tree-aligned", Some(true), classification, &[], &[]);
+            let actions = topology_next_actions("tree-aligned", Some(true), classification, &[]);
 
             assert_eq!(actions, vec![expected]);
         }
@@ -5902,13 +6004,8 @@ Merge this PR with a regular merge commit; do not squash.
 
     #[test]
     fn next_actions_stop_when_source_ahead_has_product_drift() {
-        let actions = topology_next_actions(
-            "source-ahead",
-            Some(false),
-            "promotion-merge-only",
-            &[],
-            &[],
-        );
+        let actions =
+            topology_next_actions("source-ahead", Some(false), "promotion-merge-only", &[]);
 
         assert_eq!(
             actions,
@@ -5919,12 +6016,49 @@ Merge this PR with a regular merge commit; do not squash.
     }
 
     #[test]
+    fn next_actions_do_not_recommend_promoting_over_missing_source_proof() -> Result<()> {
+        for classification in ["non-promotion", "mixed", "unavailable"] {
+            let actions = topology_next_actions(
+                "tree-aligned",
+                Some(true),
+                classification,
+                &["def1234 swarm work".to_string()],
+            );
+            anyhow::ensure!(
+                actions
+                    .iter()
+                    .all(|a| !a.contains("Open a source promotion")),
+                "{actions:?}"
+            );
+            anyhow::ensure!(
+                actions.iter().any(|a| a.contains("Pause promotion")),
+                "{actions:?}"
+            );
+            let recommendation = recommended_next_slice_from_statuses(
+                "clean",
+                "clean",
+                "tree-aligned",
+                classification,
+                1,
+                "clean",
+                "green",
+                "aligned",
+                "aligned",
+                "current",
+                &[],
+            );
+            anyhow::ensure!(recommendation.status == "review-needed");
+            anyhow::ensure!(recommendation.next_actions == actions);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn next_actions_promote_when_swarm_is_ahead() {
         let actions = topology_next_actions(
             "swarm-ahead",
             Some(false),
             "none",
-            &[],
             &["abc1234 docs: next swarm change".to_string()],
         );
 
@@ -5937,13 +6071,7 @@ Merge this PR with a regular merge commit; do not squash.
 
     #[test]
     fn next_actions_pause_on_source_only_drift() {
-        let actions = topology_next_actions(
-            "source-ahead",
-            Some(false),
-            "non-promotion",
-            &["abc1234 docs: source-only release note".to_string()],
-            &[],
-        );
+        let actions = topology_next_actions("source-ahead", Some(false), "non-promotion", &[]);
 
         assert!(
             actions
@@ -6003,6 +6131,7 @@ Merge this PR with a regular merge commit; do not squash.
             &report.status,
             "clean",
             "tree-aligned",
+            "none",
             0,
             "clean",
             "green",

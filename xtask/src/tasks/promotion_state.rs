@@ -936,6 +936,48 @@ swarm_tree_entry = { mode = "100644", object_type = "blob", oid = "bbbbbbbbbbbbb
     }
 
     #[test]
+    fn exceptional_transitions_require_an_explicit_discard_source_resolution() -> Result<()> {
+        for (path, disposition, self_referential, rule) in [
+            (
+                "docs/xtask.md",
+                "converged_at_target",
+                false,
+                "converged_at_target",
+            ),
+            (
+                PROMOTION_STATE_PATH,
+                "missing_in_swarm",
+                true,
+                "self_referential",
+            ),
+        ] {
+            let error = manifest_with_transition(&format!(
+                r#"
+[[transition]]
+source_pr = "EffortlessMetrics/shiplog#674"
+source_merge_sha = "b31d5f6d9700698b463d8f2b71b9d48a191f433c"
+source_target = "1111111111111111111111111111111111111111"
+swarm_target = "2222222222222222222222222222222222222222"
+[[transition.path]]
+path = "{path}"
+disposition = "{disposition}"
+self_referential = {self_referential}
+"#
+            ))
+            .err()
+            .with_context(|| format!("accepted {rule} without a resolution"))?;
+            anyhow::ensure!(
+                error.to_string()
+                    == format!(
+                        "transition EffortlessMetrics/shiplog#674 path {path} {rule} requires discard_source resolution"
+                    ),
+                "wrong rejection for {rule}: {error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn self_referential_transition_allows_the_manifest_and_generated_view() -> Result<()> {
         let state = manifest_with_transition(
             r#"
