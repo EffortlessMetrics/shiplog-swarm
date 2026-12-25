@@ -143,10 +143,14 @@ The topology section classifies the full source-ahead commit range and the
 changed paths. It reports raw tree identity separately from product-tree
 alignment, recognizes only exact, current entries in `source-only-paths.toml`
 as approved governance, and keeps unknown or product paths fail-closed as
-drift. This lets a later approved source governance commit coexist with the
-latest `promote/swarm-*` merge without hiding product changes. The local
-checkout section reports clean/dirty status, preserves visible entries for the
-known protected workspace roots `.claude/` and `target-audit/`, and only treats
+drift. An active transition in
+[`promotion-state.toml`](../plans/shiplog-swarm/promotion-state.toml) covers
+the recorded commit and, for a merge, the commits introduced relative to its
+first parent. Consumed receipts confer no coverage. Unexplained commits and
+unavailable evidence require review even when the final trees match.
+
+The local checkout section reports clean/dirty status, preserves entries for
+the known protected workspace roots `.claude/` and `target-audit/`, and only treats
 tracked changes or unknown untracked paths as blocking. It also reports any local
 branches already merged into source or swarm so agents can clean up their own
 merged branches deliberately. Its review commands check both GitHub repos for
@@ -163,7 +167,13 @@ merge commit against the swarm head, including both swarm and source proof, and
 lists any failed receipt checks with the missing field or required phrase. The
 branch-protection section checks that
 `shiplog-swarm/main` requires only `Shiplog Rust Small Result`, not conditional
-runner jobs. The receipt freshness section shows which latest swarm/source
+runner jobs. For source `main`, a legacy protection 404 triggers a paginated
+lookup of [all active rules for the branch](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch).
+Only an empty, complete result establishes that the branch is unprotected.
+Denied reads and incomplete data produce `unavailable` with unknown enforcement
+fields and a JSON `null` for `actual_required_status_checks`.
+
+The receipt freshness section shows which latest swarm/source
 promotion receipts need to be carried into the next substantive swarm PR. It
 does not mutate source artifacts, rerun CI, change branch protection, open or
 close PRs/issues, delete branches, or replace the dedicated validators.
