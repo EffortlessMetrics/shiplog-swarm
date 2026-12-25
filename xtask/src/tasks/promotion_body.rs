@@ -62,21 +62,28 @@ pub(crate) fn render(inputs: &PromotionBodyInputs) -> Result<String> {
             normalize_included_swarm_prs(&inputs.included_swarm_prs),
             false,
         )
-    } else if !inputs.current_pending_swarm_prs.is_empty() {
-        (
-            normalize_included_swarm_prs(&inputs.current_pending_swarm_prs),
-            false,
-        )
     } else {
-        (
-            infer_included_swarm_prs(
-                &inputs.workspace_root,
-                &inputs.source_ref,
-                &inputs.swarm_ref,
-                &swarm_head,
-            )?,
-            true,
-        )
+        let mut receipts = normalize_included_swarm_prs(&inputs.current_pending_swarm_prs);
+        let inferred_only = receipts.is_empty();
+        // The pending list can predate the latest merges, so add what history
+        // shows instead of presenting a stale list as complete.
+        for receipt in infer_included_swarm_prs(
+            &inputs.workspace_root,
+            &inputs.source_ref,
+            &inputs.swarm_ref,
+            &swarm_head,
+        )? {
+            if receipts.contains(&receipt) {
+                continue;
+            }
+            if !inferred_only {
+                eprintln!(
+                    "promotion-body: {receipt} is merged but missing from pending.swarm_pr_range; including it"
+                );
+            }
+            receipts.push(receipt);
+        }
+        (receipts, inferred_only)
     };
 
     let data = PromotionBodyData {
@@ -352,12 +359,39 @@ mod tests {
     }
 
     #[test]
-    fn current_pending_receipts_win_over_partial_subject_inference() {
-        let inputs = PromotionBodyInputs {
-            workspace_root: PathBuf::from("."),
-            source_ref: "origin/main".to_string(),
-            swarm_ref: "swarm/main".to_string(),
-            swarm_head: Some("e303d696bd063d8362ec30c2c0d72b2a68cf9498".to_string()),
+    fn stale_pending_receipts_are_extended_from_history() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        git_output(repo.path(), &["init", "--initial-branch=source"])?;
+        for (branch, subject) in [
+            ("source", "base"),
+            // Custom squash subject: only the pending list knows this is #371.
+            ("swarm", "feat: custom subject"),
+            ("swarm", "feat: listed (#373)"),
+            ("swarm", "feat: merged after the list was written (#381)"),
+        ] {
+            git_output(repo.path(), &["checkout", "-B", branch])?;
+            git_output(
+                repo.path(),
+                &[
+                    "-c",
+                    "user.name=Promotion Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    subject,
+                ],
+            )?;
+        }
+
+        let body = render(&PromotionBodyInputs {
+            workspace_root: repo.path().to_path_buf(),
+            source_ref: "source".to_string(),
+            swarm_ref: "swarm".to_string(),
+            swarm_head: None,
             included_swarm_prs: Vec::new(),
             current_pending_swarm_prs: vec![
                 "EffortlessMetrics/shiplog-swarm#371".to_string(),
@@ -368,16 +402,15 @@ mod tests {
             source_pr_run: None,
             source_post_merge_run: None,
             output: PathBuf::from("target/source-of-truth/promotion-body.md"),
-        };
+        })?;
 
-        let body = render(&inputs).expect("pending receipts should render without git inference");
-        let first = body
-            .find("EffortlessMetrics/shiplog-swarm#371")
-            .expect("first pending receipt should be present");
-        let second = body
-            .find("EffortlessMetrics/shiplog-swarm#373")
-            .expect("second pending receipt should be present");
-        assert!(first < second);
+        let receipts: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("- EffortlessMetrics/shiplog-swarm#"))
+            .collect();
+        anyhow::ensure!(receipts == ["371", "373", "381"], "{body}");
+        anyhow::ensure!(!body.contains("Inferred from squash-merge subjects only"));
+        Ok(())
     }
 
     #[test]

@@ -999,8 +999,10 @@ fn run_git_with_stdin(args: &[&str], stdin: &str) -> Result<String> {
 
 fn pull_request_patch(port: &impl TransitionPort, repo: &str, receipt: &str) -> Result<String> {
     let number = receipt_number(receipt, repo)?;
+    // Not `--patch`: that returns one mailbox patch per commit, so a path edited
+    // by several commits would be judged by a single commit's section.
     let raw = port
-        .gh_output(&["pr", "diff", &number, "--repo", repo, "--patch"])
+        .gh_output(&["pr", "diff", &number, "--repo", repo])
         .with_context(|| format!("fetch patch for {receipt}"))?;
     String::from_utf8(raw).with_context(|| format!("decode patch for {receipt} as UTF-8"))
 }
@@ -1209,6 +1211,9 @@ mod tests {
                         .get(&key)
                         .with_context(|| format!("stub: no view for {key}"))?;
                     Ok(view.clone().into_bytes())
+                }
+                Some(&"diff") if args.contains(&"--patch") => {
+                    bail!("stub: --patch returns per-commit patches, not the combined diff")
                 }
                 Some(&"diff") => {
                     let patch = self

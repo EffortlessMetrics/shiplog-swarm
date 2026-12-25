@@ -915,8 +915,12 @@ fn overlay_trailer(message: &str, trailer: &str) -> Option<String> {
     })
 }
 
-/// Enumerate the swarm PRs squash-merged between the last promoted source head
-/// and the requested swarm head, inferred from `source_ref..swarm_sha`.
+/// Enumerate the swarm PRs squash-merged between the last promoted swarm head
+/// and the requested swarm head.
+///
+/// Manifest receipts come first because squash subjects can lack a `(#N)`
+/// marker. PRs visible in history but absent from the manifest are appended, so
+/// a pending list that predates the latest merges cannot omit them.
 fn included_swarm_prs(
     port: &impl PromotePort,
     workspace_root: &Path,
@@ -924,9 +928,7 @@ fn included_swarm_prs(
     swarm_sha: &str,
     current_pending: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    if let Some(receipts) = current_pending.filter(|receipts| !receipts.is_empty()) {
-        return Ok(receipts.to_vec());
-    }
+    let mut receipts = current_pending.unwrap_or_default().to_vec();
     let log = port
         .git_output(
             workspace_root,
@@ -941,7 +943,18 @@ fn included_swarm_prs(
         .with_context(|| {
             format!("promote: enumerate swarm PRs {last_promoted_swarm_head}..{swarm_sha}")
         })?;
-    Ok(extract_swarm_pr_receipts(log.lines()))
+    for receipt in extract_swarm_pr_receipts(log.lines()) {
+        if receipts.contains(&receipt) {
+            continue;
+        }
+        if current_pending.is_some_and(|pending| !pending.is_empty()) {
+            eprintln!(
+                "promote: {receipt} is merged but missing from pending.swarm_pr_range; including it"
+            );
+        }
+        receipts.push(receipt);
+    }
+    Ok(receipts)
 }
 
 /// Confirm the existing promotion branch can be fast-forwarded to the overlay
@@ -5078,7 +5091,7 @@ merge-old source-parent another-swarm-head
     }
 
     #[test]
-    fn included_swarm_prs_prefers_current_manifest_receipts() -> Result<()> {
+    fn included_swarm_prs_extends_stale_manifest_receipts_from_history() -> Result<()> {
         let fixture = fixture_git()?;
         let pending = vec![
             "EffortlessMetrics/shiplog-swarm#371".to_string(),
@@ -5091,7 +5104,26 @@ merge-old source-parent another-swarm-head
             &fixture.current,
             Some(&pending),
         )?;
-        ensure!(receipts == pending);
+        // #371 and #379 have no `(#N)` subject; #255 merged after the manifest
+        // list was written.
+        ensure!(
+            receipts
+                == [
+                    "EffortlessMetrics/shiplog-swarm#371",
+                    "EffortlessMetrics/shiplog-swarm#379",
+                    "EffortlessMetrics/shiplog-swarm#255",
+                ]
+        );
+
+        let complete = vec!["EffortlessMetrics/shiplog-swarm#255".to_string()];
+        let receipts = included_swarm_prs(
+            &SystemPort,
+            fixture.dir.path(),
+            &fixture.promoted,
+            &fixture.current,
+            Some(&complete),
+        )?;
+        ensure!(receipts == complete);
         Ok(())
     }
 

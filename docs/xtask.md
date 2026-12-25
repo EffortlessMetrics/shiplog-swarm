@@ -226,7 +226,8 @@ cargo xtask promotion-body --output target/source-of-truth/promotion-body.md
 By default it resolves the current bounded promotion manifest and uses its
 `pending.swarm_pr_range` as the included-PR receipt list. This avoids silently
 losing PRs when a squash-merge commit has a custom subject without a trailing
-`(#N)` marker. If the manifest has no pending receipts, it falls back to
+`(#N)` marker. PRs that `origin/main..swarm/main` shows but the manifest does
+not list yet are appended and reported on stderr. If the manifest has no pending receipts, it falls back to
 inferring PRs from `origin/main..swarm/main` commit subjects like `(#150)` and
 marks the body for completeness review. Run IDs can be supplied when known:
 
@@ -289,7 +290,10 @@ cargo xtask promote --swarm-sha <exact-swarm-sha> --verify-only
 The command checks shared ancestry and a completed successful
 Shiplog Rust Small Result run for the exact SHA, then creates or fast-forwards
 promote/swarm-current-<sha> on the source remote and writes the existing
-promotion-body contract. Before a non-dry-run execution, it also verifies that
+promotion-body contract. The included-PR list is `pending.swarm_pr_range` plus any
+`(#N)` squash subject merged since the last promoted swarm head that the
+manifest does not list yet; each addition is reported on stderr so the manifest
+can be refreshed. Before a non-dry-run execution, it also verifies that
 source `main` has legacy branch protection or an active repository ruleset
 requiring the exact `reject-routine-bot-pr` Source Automation Guard check.
 Missing protection, malformed protection data, or a missing required guard
