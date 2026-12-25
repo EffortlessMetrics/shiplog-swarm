@@ -67,12 +67,9 @@ pub(crate) fn render(inputs: &PromotionBodyInputs) -> Result<String> {
         let inferred_only = receipts.is_empty();
         // The pending list can predate the latest merges, so add what history
         // shows instead of presenting a stale list as complete.
-        for receipt in infer_included_swarm_prs(
-            &inputs.workspace_root,
-            &inputs.source_ref,
-            &inputs.swarm_ref,
-            &swarm_head,
-        )? {
+        for receipt in
+            infer_included_swarm_prs(&inputs.workspace_root, &inputs.source_ref, &swarm_head)?
+        {
             if receipts.contains(&receipt) {
                 continue;
             }
@@ -137,12 +134,25 @@ fn git_output_lines(workspace_root: &Path, args: &[&str]) -> Result<Vec<String>>
 fn infer_included_swarm_prs(
     workspace_root: &Path,
     source_ref: &str,
-    swarm_ref: &str,
     swarm_head: &str,
 ) -> Result<Vec<String>> {
-    let range = format!("{source_ref}..{swarm_ref}");
-    let subjects = git_output_lines(workspace_root, &["log", "--pretty=%s", &range])
-        .with_context(|| format!("promotion-body: list commits in {range}"))?;
+    // An overlay's second parent lives on source. Exclude the previously
+    // landed swarm graph explicitly, including when drafting the proof for
+    // a merge that has just landed at the requested head.
+    let overlays = super::promote::landed_overlays(workspace_root, source_ref, swarm_head)?;
+    let previous = overlays
+        .iter()
+        .find(|overlay| !same_commit_id(&overlay.swarm_head, swarm_head));
+    let subjects_in = |range: &str| {
+        let mut args = vec!["log", "--pretty=%s", range];
+        if let Some(previous) = previous {
+            args.extend(["--not", &previous.swarm_head]);
+        }
+        git_output_lines(workspace_root, &args)
+            .with_context(|| format!("promotion-body: list commits in {range}"))
+    };
+    let range = format!("{source_ref}..{swarm_head}");
+    let subjects = subjects_in(&range)?;
     let prs = included_swarm_prs_from_subjects(&subjects);
     if !prs.is_empty() {
         return Ok(prs);
@@ -153,15 +163,14 @@ fn infer_included_swarm_prs(
     let Some(parent_range) = promotion_merge_parent_range(&parent_line, swarm_head) else {
         return Ok(prs);
     };
-    let subjects = git_output_lines(workspace_root, &["log", "--pretty=%s", &parent_range])
-        .with_context(|| format!("promotion-body: list merged swarm commits in {parent_range}"))?;
+    let subjects = subjects_in(&parent_range)?;
     Ok(included_swarm_prs_from_subjects(&subjects))
 }
 
 fn included_swarm_prs_from_subjects(subjects: &[String]) -> Vec<String> {
     let mut prs = Vec::new();
     for subject in subjects.iter().rev() {
-        if let Some(number) = extract_parenthesized_pull_request_number(subject) {
+        if let Some(number) = super::promote::extract_trailing_pr_number(subject) {
             let receipt = format!("{SWARM_REPO}#{number}");
             if !prs.contains(&receipt) {
                 prs.push(receipt);
@@ -214,13 +223,6 @@ fn same_commit_id(left: &str, right: &str) -> bool {
         return true;
     }
     left.len().min(right.len()) >= 7 && (left.starts_with(right) || right.starts_with(left))
-}
-
-fn extract_parenthesized_pull_request_number(subject: &str) -> Option<u64> {
-    let start = subject.rfind("(#")?;
-    let rest = &subject[start + 2..];
-    let end = rest.find(')')?;
-    rest[..end].parse().ok()
 }
 
 fn render_promotion_body(data: &PromotionBodyData) -> String {
@@ -365,7 +367,7 @@ mod tests {
         for (branch, subject) in [
             ("source", "base"),
             // Custom squash subject: only the pending list knows this is #371.
-            ("swarm", "feat: custom subject"),
+            ("swarm", "feat: custom subject referencing (#25) in passing"),
             ("swarm", "feat: listed (#373)"),
             ("swarm", "feat: merged after the list was written (#381)"),
         ] {
@@ -387,7 +389,7 @@ mod tests {
             )?;
         }
 
-        let body = render(&PromotionBodyInputs {
+        let mut inputs = PromotionBodyInputs {
             workspace_root: repo.path().to_path_buf(),
             source_ref: "source".to_string(),
             swarm_ref: "swarm".to_string(),
@@ -402,7 +404,8 @@ mod tests {
             source_pr_run: None,
             source_post_merge_run: None,
             output: PathBuf::from("target/source-of-truth/promotion-body.md"),
-        })?;
+        };
+        let body = render(&inputs)?;
 
         let receipts: Vec<&str> = body
             .lines()
@@ -410,6 +413,16 @@ mod tests {
             .collect();
         anyhow::ensure!(receipts == ["371", "373", "381"], "{body}");
         anyhow::ensure!(!body.contains("Inferred from squash-merge subjects only"));
+
+        // The branch has advanced past the head captured for this draft.
+        inputs.swarm_head = Some(git_output(repo.path(), &["rev-parse", "swarm~1"])?);
+        inputs.swarm_ref = "a-ref-that-no-longer-exists".to_string();
+        let pinned = render(&inputs)?;
+        let receipts: Vec<&str> = pinned
+            .lines()
+            .filter_map(|line| line.strip_prefix("- EffortlessMetrics/shiplog-swarm#"))
+            .collect();
+        anyhow::ensure!(receipts == ["371", "373"], "{pinned}");
         Ok(())
     }
 

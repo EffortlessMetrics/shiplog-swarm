@@ -830,15 +830,22 @@ fn inspect_git_topology(
         &["log", "--oneline", &format!("{SWARM_REF}..{SOURCE_REF}")],
         &mut notes,
     );
-    let swarm_ahead_result = git_lines_checked(
-        workspace_root,
-        &["log", "--oneline", &format!("{SOURCE_REF}..{SWARM_REF}")],
-        &mut notes,
-    );
+    let overlays = super::promote::landed_overlays(workspace_root, SOURCE_REF, SWARM_REF)
+        .map_err(|error| notes.push(format!("inspect source overlay checkpoints: {error:#}")))
+        .ok();
+    let range = format!("{SOURCE_REF}..{SWARM_REF}");
+    let mut args = vec!["log", "--oneline", &range];
+    if let Some(latest) = overlays.as_ref().and_then(|values| values.first()) {
+        args.extend(["--not", &latest.swarm_head]);
+    }
+    let swarm_ahead_result = git_lines_checked(workspace_root, &args, &mut notes);
     let source_ahead = source_ahead_result.clone().unwrap_or_default();
     let swarm_ahead = swarm_ahead_result.clone().unwrap_or_default();
-    let (transition_evidence_commits, transition_evidence_available) =
+    let (mut transition_evidence_commits, transition_evidence_available) =
         source_transition_evidence_commits(workspace_root, SOURCE_REF, &mut notes);
+    if let Some(landed) = &overlays {
+        transition_evidence_commits.extend(landed.iter().map(|overlay| overlay.commit.clone()));
+    }
     let (mut source_ahead_summary, commit_paths_available) = classify_source_ahead_with_git(
         workspace_root,
         &source_ahead,
@@ -884,6 +891,7 @@ fn inspect_git_topology(
     let path_classification = path_classification.unwrap_or_default();
     if source_ahead_result.is_none()
         || swarm_ahead_result.is_none()
+        || overlays.is_none()
         || !commit_paths_available
         || !transition_evidence_available
     {
@@ -5569,6 +5577,127 @@ Merge this PR with a regular merge commit; do not squash.
         assert_eq!(summary.classification, "non-promotion");
         assert_eq!(summary.transition_evidence_commits, vec![transition]);
         assert_eq!(summary.other_commits, vec![unexplained]);
+    }
+
+    #[test]
+    fn overlay_checkpoint_excludes_the_landed_batch_without_authorizing_ancestors() -> Result<()> {
+        let dir = git_fixture()?;
+        let root = dir.path();
+        let base = git_output(root, &["rev-parse", "HEAD"])?;
+        let commit = |tree: &str, parent: &str, message: &str| {
+            git_output(root, &["commit-tree", tree, "-p", parent, "-m", message])
+        };
+        let tree = "HEAD^{tree}";
+        let landed = commit(tree, &base, "before checkpoint (#11)")?;
+        let pending = commit(tree, &landed, "after checkpoint (#12)")?;
+        let parent = commit(tree, &base, "unexplained on source")?;
+        let overlay = commit(
+            tree,
+            &parent,
+            &format!(
+                "chore(promote): overlay source with swarm {landed}\n\nShiplog-Source-Head: {parent}\nShiplog-Swarm-Head: {landed}"
+            ),
+        )?;
+        let merge = |second: &str| {
+            git_output(
+                root,
+                &[
+                    "commit-tree",
+                    tree,
+                    "-p",
+                    &parent,
+                    "-p",
+                    second,
+                    "-m",
+                    "Merge pull request #13 from EffortlessMetrics/promote/swarm-current-abc",
+                ],
+            )
+        };
+        let landed_merge = merge(&overlay)?;
+        let set_source =
+            |sha: &str| git_output(root, &["update-ref", "refs/remotes/origin/main", sha]);
+        let set_swarm =
+            |sha: &str| git_output(root, &["update-ref", "refs/remotes/swarm/main", sha]);
+        let draft = || {
+            super::super::promotion_body::render(
+                &super::super::promotion_body::PromotionBodyInputs {
+                    workspace_root: root.to_path_buf(),
+                    source_ref: "origin/main".to_owned(),
+                    swarm_ref: "swarm/main".to_owned(),
+                    swarm_head: None,
+                    included_swarm_prs: Vec::new(),
+                    current_pending_swarm_prs: vec!["#12".to_owned()],
+                    swarm_pr_run: None,
+                    swarm_main_run: None,
+                    source_pr_run: None,
+                    source_post_merge_run: None,
+                    output: root.join("unused.md"),
+                },
+            )
+        };
+        set_source(&landed_merge)?;
+        set_swarm(&pending)?;
+        let body = draft()?;
+        anyhow::ensure!(
+            body.contains("shiplog-swarm#12") && !body.contains("shiplog-swarm#11"),
+            "already promoted PR was included: {body}"
+        );
+        let display = |sha: &str| git_output(root, &["log", "-1", "--oneline", sha]);
+        let report = inspect_git_topology(root, &[]);
+        anyhow::ensure!(
+            report.swarm_ahead == [display(&pending)?],
+            "{:?}",
+            report.swarm_ahead
+        );
+        anyhow::ensure!(report.source_ahead_other_commits == [display(&parent)?]);
+        anyhow::ensure!(report.source_ahead_transition_evidence_commits == [display(&overlay)?]);
+        anyhow::ensure!(report.source_ahead_classification == "mixed");
+
+        set_swarm(&landed)?;
+        let report = inspect_git_topology(root, &[]);
+        anyhow::ensure!(report.swarm_ahead.is_empty());
+        // Once the next batch lands, the body still needs that batch to
+        // update source proof. It must never pull the older one back in.
+        set_swarm(&pending)?;
+        let next = commit(
+            tree,
+            &landed_merge,
+            &format!(
+                "overlay\n\nShiplog-Source-Head: {landed_merge}\nShiplog-Swarm-Head: {pending}"
+            ),
+        )?;
+        let next_merge = git_output(
+            root,
+            &[
+                "commit-tree",
+                tree,
+                "-p",
+                &landed_merge,
+                "-p",
+                &next,
+                "-m",
+                "Merge pull request #14 from EffortlessMetrics/promote/swarm-current-def",
+            ],
+        )?;
+        set_source(&next_merge)?;
+        let body = draft()?;
+        anyhow::ensure!(body.contains("shiplog-swarm#12") && !body.contains("shiplog-swarm#11"));
+        let report = inspect_git_topology(root, &[]);
+        anyhow::ensure!(report.swarm_ahead.is_empty());
+        anyhow::ensure!(report.source_ahead_other_commits == [display(&parent)?]);
+
+        let bad = commit(
+            tree,
+            &base,
+            &format!(
+                "copied trailers\n\nShiplog-Source-Head: {parent}\nShiplog-Swarm-Head: {landed}"
+            ),
+        )?;
+        set_source(&merge(&bad)?)?;
+        let rejected = inspect_git_topology(root, &[]);
+        anyhow::ensure!(rejected.source_ahead_classification == "unavailable");
+        anyhow::ensure!(draft().is_err());
+        Ok(())
     }
 
     #[test]

@@ -149,6 +149,14 @@ the recorded commit and, for a merge, the commits introduced relative to its
 first parent. Consumed receipts confer no coverage. Unexplained commits and
 unavailable evidence require review even when the final trees match.
 
+A regular source overlay has the source parent as its sole parent and
+records the swarm head in its trailers. The report verifies the checkpoint
+parents, swarm ancestry and matching merge tree. The overlay may differ from
+its swarm head only on approved source paths. Count that overlay as evidence,
+and exclude its landed swarm history from the pending count. Unrelated
+source commits still require review. The report does not replace the
+resolution-plan check in `promote --verify-only`.
+
 The local checkout section reports clean/dirty status, preserves entries for
 the known protected workspace roots `.claude/` and `target-audit/`, and only treats
 tracked changes or unknown untracked paths as blocking. It also reports any local
@@ -226,10 +234,11 @@ cargo xtask promotion-body --output target/source-of-truth/promotion-body.md
 By default it resolves the current bounded promotion manifest and uses its
 `pending.swarm_pr_range` as the included-PR receipt list. This avoids silently
 losing PRs when a squash-merge commit has a custom subject without a trailing
-`(#N)` marker. PRs that `origin/main..swarm/main` shows but the manifest does
-not list yet are appended and reported on stderr. If the manifest has no pending receipts, it falls back to
-inferring PRs from `origin/main..swarm/main` commit subjects like `(#150)` and
-marks the body for completeness review. Run IDs can be supplied when known:
+`(#N)` marker. The generator supplements missing receipts from commit
+subjects and reports additions on stderr. The pending range ends at the
+requested swarm head. It excludes source ancestry and the swarm history of
+the preceding verified overlay. A draft based entirely on commit subjects
+is marked for completeness review. Supply known run IDs with the draft.
 
 ```bash
 cargo xtask promotion-body \
@@ -239,11 +248,12 @@ cargo xtask promotion-body \
   --output target/source-of-truth/promotion-body.md
 ```
 
-After the source promotion has merged, `origin/main..swarm/main` is normally
-empty. When `origin/main` is the promotion merge and its second parent matches
-`swarm/main`, the generator infers included swarm PRs from the merge parents.
-Pass the final source run ID to update the proof section without restating the
-swarm head or included PRs:
+An overlay preserves source ancestry, so the raw Git range
+`origin/main..swarm/main` can still include previously promoted PRs.
+For a proof update immediately after a merge, the generator keeps the batch
+that landed at the requested head and excludes the preceding batch. For a
+legacy direct merge it reads the two parents when source is at that merge.
+Pass the final source run ID before advancing either branch.
 
 ```bash
 cargo xtask promotion-body \

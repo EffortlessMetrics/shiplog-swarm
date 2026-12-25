@@ -850,6 +850,66 @@ fn parse_promotion_checkpoint(
     })
 }
 
+/// A source-side commit and the exact swarm history it carries. This
+/// observation cannot grant a path resolution or certify a new promotion.
+pub(super) struct LandedOverlay {
+    pub(super) commit: String,
+    pub(super) swarm_head: String,
+}
+
+/// Source overlays do not import the swarm graph into source ancestry. Walk
+/// only the first-parent checkpoints, newest first. Require the same topology
+/// as verify-only plus tree identity and the source-only path boundary.
+pub(super) fn landed_overlays(
+    root: &Path,
+    source: &str,
+    swarm: &str,
+) -> Result<Vec<LandedOverlay>> {
+    let range = format!("{swarm}..{source}");
+    let history = git_output(
+        root,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--merges",
+            "--parents",
+            &range,
+        ],
+    )?;
+    let mut landed = Vec::new();
+    for (merge, first, second) in two_parent_merges_from_rev_list(&history) {
+        let checkpoint = parse_promotion_checkpoint(&SystemPort, root, &merge, &first, &second)?;
+        if checkpoint.shape != CheckpointShape::Overlay {
+            continue;
+        }
+        let head = checkpoint.swarm_head;
+        ensure!(
+            head.len() == 40 && head.chars().all(|c| c.is_ascii_hexdigit()),
+            "invalid swarm head recorded by {second}"
+        );
+        ensure_ancestor_with_port(&SystemPort, root, &head, swarm, "unreachable overlay input")?;
+        ensure!(
+            git_diff_names(&SystemPort, root, &merge, &second)?.is_empty(),
+            "promotion {merge} changed the overlay tree"
+        );
+        let differences = git_diff_names(&SystemPort, root, &head, &second)?;
+        if !differences.is_empty() {
+            let allowed = load_source_only_paths(root)?;
+            for path in differences {
+                ensure!(
+                    allowed.contains(&path),
+                    "overlay {second} differs from swarm outside source governance at {path:?}"
+                );
+            }
+        }
+        landed.push(LandedOverlay {
+            commit: second,
+            swarm_head: head,
+        });
+    }
+    Ok(landed)
+}
+
 /// Every two-parent merge reachable from `source_head`, newest first.
 ///
 /// Octopus merges are excluded by the arity filter: they are not the required
@@ -2044,10 +2104,13 @@ fn extract_swarm_pr_receipts<'a>(subjects: impl Iterator<Item = &'a str>) -> Vec
 }
 
 /// Parse the trailing `(#N)` PR number from a squash-merge commit subject.
-fn extract_trailing_pr_number(subject: &str) -> Option<u64> {
+pub(super) fn extract_trailing_pr_number(subject: &str) -> Option<u64> {
     let subject = subject.trim_end();
     let start = subject.rfind("(#")?;
-    let number = subject[start + 2..].strip_suffix(')')?;
+    let number = subject
+        .get(start..)?
+        .strip_prefix("(#")?
+        .strip_suffix(')')?;
     number.parse().ok()
 }
 
@@ -2319,9 +2382,12 @@ fn git_output_with_env(
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(super::transition::decode_git_stdout(args, &output.stdout)?
-        .trim()
-        .to_string())
+    let stdout = super::transition::decode_git_stdout(args, &output.stdout)?;
+    // Leading whitespace can be part of the first NUL-delimited file name.
+    if args.contains(&"-z") {
+        return Ok(stdout.to_string());
+    }
+    Ok(stdout.trim().to_string())
 }
 
 fn git_status(workspace_root: &Path, args: &[&str]) -> Result<()> {
@@ -2393,6 +2459,23 @@ mod tests {
             object_type: object_type.to_string(),
             oid: oid.to_string(),
         }
+    }
+
+    #[test]
+    fn nul_delimited_diff_retains_leading_spaces_in_first_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git_output(root, &["init", "--quiet"])?;
+        let initial = git_output(root, &["write-tree"])?;
+        std::fs::write(root.join(" leading.txt"), "new")?;
+        git_output(root, &["add", "--", " leading.txt"])?;
+        let tree = git_output(root, &["write-tree"])?;
+        let names = git_diff_names(&SystemPort, root, &initial, &tree)?;
+        ensure!(
+            names == [" leading.txt"],
+            "path identity changed: {names:?}"
+        );
+        Ok(())
     }
 
     #[test]
