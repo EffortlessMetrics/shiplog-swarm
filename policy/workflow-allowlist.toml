@@ -29,8 +29,8 @@ expires = "permanent"
 [[entry]]
 path = ".github/workflows/source-automation-guard.yml"
 owner = "repo-infra/release"
-reason = "Source-side fail-closed guard for routine Dependabot and Factory Droid product PRs. It runs only in canonical source, reads pull-request metadata without checkout, and leaves remediation in shiplog-swarm."
-permissions = ["contents:read", "pull-requests:read"]
+reason = "Manual rehearsal of actor classification on swarm. No PR triggers, checkout or token permissions."
+permissions = []
 secrets_used = []
 external_actions = []
 created = "2026-08-02"
@@ -325,6 +325,17 @@ expires = "permanent"
 # Canonical source keeps its own copy of these workflows (see
 # policy/source-only-paths.toml). Each entry below replaces the shared entry for
 # the same path when policy/automation-authority.toml pins the source role.
+
+[[entry]]
+path = ".github/workflows/source-automation-guard.yml"
+repository_role = "source"
+owner = "repo-infra/release"
+reason = "Source reads PR metadata to reject routine Dependabot and Factory Droid PRs. Also permits synthetic actor checks without checking out PR code."
+permissions = ["contents:read", "pull-requests:read"]
+secrets_used = []
+external_actions = []
+created = "2026-12-25"
+expires = "permanent"
 
 [[entry]]
 path = ".github/workflows/release.yml"
