@@ -1,49 +1,33 @@
 # Required-Check Migration
 
-How GitHub branch-protection required checks move across the v0.5.0
-rollout, and why each move happens.
+How to migrate required checks on the public source repository. The
+historical v0.5.0 rollout below records earlier job names and decisions.
 
 This pairs with [`branch-protection.md`](branch-protection.md) (the rule)
 and [`ci-lane-map.md`](ci-lane-map.md) (the inventory). It exists so a
 later PR cannot quietly land a required-check change without a recorded
 migration step.
 
-## The headline
+## Current and proposed checks
 
-```text
-Today  (post-rollout): 1 required source check on `main`
-                       (`reject-routine-bot-pr` in active ruleset `main`)
-Target (steady state): 5 required checks on `main`
-                       (CI / Check ubuntu, CI / Check windows,
-                        CI / cargo-deny, CI / Policy gates,
-                        pr-plan / forecast)
-```
+Source `main` requires the metadata-only `reject-routine-bot-pr` check.
+Swarm `main` requires `Shiplog Rust Small Result`. The
+[branch protection table](branch-protection.md#required-checks-target-steady-state)
+is the single list of proposed additional source checks. Keep the source
+guard in place during migration.
 
-The v0.5.0 ladder (#140–#157) shipped without enabling the source
-correctness-check set. Source `main` now has an active ruleset with the
-metadata-only `reject-routine-bot-pr` guard. The migration rules below
-describe how the remaining correctness-check changes **must** be sequenced;
-they are forward-looking guidance, not a retrospective changelog of changes
-that have already been applied.
+Before requiring any new check, confirm its exact check-run name on a
+source PR. For example, the `ci.yml` matrix uses the label `self-hosted`,
+even when the source runner is GitHub-hosted. Its three jobs currently run
+on main and `full-ci` PRs. They need a default PR route before enforcement.
+The forecast is advisory in
+[the lane ledger](../../policy/ci-lanes.toml).
 
-Required-check renames and additions happen at specific points in the
-ladder. Required-check removals happen as separate PRs after the lane
-they replace has been observed stable.
+Introduce new checks before changing protection. Remove the checks they
+replace in a separate PR after the replacements have demonstrated stable
+results.
 
-## Today (post-v0.5.0)
-
-Source `main` is governed by an active ruleset. It currently requires
-`reject-routine-bot-pr`; the future correctness-check set is what
-`policy/ci-lanes.toml` marks `blocking = true` for `default_pr = true`
-lanes:
-
-| Required check (target) | Source | Notes |
-|---|---|---|
-| `CI / Check (ubuntu-latest)` | `ci.yml` | Primary correctness gate |
-| `CI / Check (windows-latest)` | `ci.yml` | Cross-platform parity |
-| `CI / cargo-deny` | `ci.yml` | Dependency policy |
-| `CI / Policy gates` | `ci.yml` (added in PR #165, expanded for SHIPLOG-SPEC-0010) | Policy and source-of-truth enforcement: schemas, doc artifacts, active goals, support tiers, and blocking-allowlist file/lint/panic checks |
-| `pr-plan / forecast` | `pr-plan.yml` (added in PR #146; never enforced as required during v0.5.0) | LEM forecast + risk-pack receipt |
+## Historical rollout
 
 The `CI / MSRV (1.95)` check previously appeared here; it was dropped
 in PR #164 as redundant compile coverage with `Check (ubuntu-latest)`.
@@ -185,8 +169,8 @@ The migration rules below avoid this:
 3. A PR that adds a new required check **may** wait one cycle on `main`
    before adding it to branch protection (proves the check actually
    succeeds).
-4. Required checks must reference summary checks where possible (e.g.
-   `CI / Check (ubuntu-latest)` is the summary for that matrix leaf).
+4. Prefer a stable summary such as `Shiplog Rust Small Result`. Verify
+   the emitted check name before changing the required context.
 5. Skipped-by-policy lanes (see [`skipped-by-policy.md`](skipped-by-policy.md))
    must report a definite skip reason, not "pending."
 

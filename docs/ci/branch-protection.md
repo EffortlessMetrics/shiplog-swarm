@@ -60,22 +60,17 @@ ordinary swarm PR.
 
 ## Required checks (target steady state)
 
-These describe the future correctness checks that should be added to the
-source ruleset after they have completed a safe migration cycle. The active
-ruleset currently requires only `reject-routine-bot-pr`, which is the
-source-side merge-control boundary for routine automation. The legacy
-`/branches/main/protection` endpoint returning 404 is not evidence that the
-source branch is unprotected. The table is the **target** set, encoded by the
-routed default PR summary and by
-`blocking = true` lanes in
-[`policy/ci-lanes.toml`](../../policy/ci-lanes.toml). It describes what
-should be additionally required on `shiplog/main` after migration, not what
-is currently enforced on either repository.
+Keep the required source guard in place. The table lists candidates to
+add after a [safe migration](required-check-migration.md). The routed
+aggregate runs on both repositories. The forecast is advisory, and the
+three blocking CI jobs run on main or with `full-ci`. Check the
+[lane ledger](../../policy/ci-lanes.toml) and the actual check-run names on
+an ordinary source PR before changing the ruleset.
 
 | Required check | Source | Why required |
 |---|---|---|
-| `Shiplog Rust Small Result` | routed swarm gate | Default PR correctness summary |
-| `pr-plan / forecast` | `pr-plan.yml` (added in PR #146) | LEM forecast + risk-pack receipt |
+| `Shiplog Rust Small Result` | `em-ci-routed-shiplog-rust.yml` | Default PR correctness summary |
+| `PR Plan / forecast` | `pr-plan.yml` (added in PR #146) | LEM forecast + risk-pack receipt |
 | `CI / Check (self-hosted)` | `ci.yml` | Main/full-ci Rust correctness gate |
 | `CI / cargo-deny` | `ci.yml` | Main/full-ci dependency policy |
 | `CI / Policy gates` | `ci.yml` (added in PR #165, expanded for SHIPLOG-SPEC-0010) | Main/full-ci policy and source-of-truth enforcement: schemas, doc artifacts, active goals, support tiers, and blocking-allowlist file/lint/panic checks |
@@ -128,20 +123,15 @@ pending-check deadlocks, rename in-merge, etc.).
 
 ## Why source correctness checks are not blocking today
 
-The active `main` ruleset on `shiplog` currently requires only
-`reject-routine-bot-pr`. That guard blocks routine Dependabot and Factory
-Droid product PRs while allowing normal authors, but it is not a substitute
-for the broader correctness set below. The `shiplog-swarm/main` branch does
-enforce `Shiplog Rust Small Result`; that is the normal-development gate.
-The "target steady state" table above describes what `blocking = true` lanes
-in `policy/ci-lanes.toml` should add to the source ruleset after migration;
-it is not a description of currently enforced source checks.
+The source ruleset enforces `reject-routine-bot-pr` to block routine
+Dependabot and Factory Droid product PRs. The maintainer checks the routed
+aggregate separately before a promotion. A required check with no result
+blocks a merge, even when the aggregate is green. Inspect the Actions run
+annotations if the guard fails to start. The
+[automation authority guide](../governance/automation-authority.md)
+describes the trusted workflow and its event routes.
 
-Adding the remaining correctness checks to `shiplog/main` is a separate
-release decision. Until that happens, the configured `ci.yml` routes still
-run for pushes to `main` and `full-ci` pull requests, but the source ruleset
-does not yet force the broader correctness set before merge. The required
-`reject-routine-bot-pr` check remains the source merge-control boundary.
+Adding required correctness checks to source is a separate release decision.
 
 ## See also
 
