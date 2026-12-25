@@ -210,22 +210,31 @@ fn assert_packet_quality_report_matches_packet(report_json: &serde_json::Value, 
     }
 }
 
-fn assert_intake_packet_checksum(run_dir: &Path) {
-    let packet = std::fs::read(run_dir.join("packet.md")).unwrap();
-    assert!(packet.starts_with(b"# Packet Readiness"));
+fn check_intake_packet_checksum(run_dir: &Path) -> anyhow::Result<()> {
+    let packet = std::fs::read(run_dir.join("packet.md"))?;
+    anyhow::ensure!(
+        packet.starts_with(b"# Packet Readiness"),
+        "packet lacks readiness"
+    );
     let manifest: BundleManifest =
-        serde_json::from_slice(&std::fs::read(run_dir.join("bundle.manifest.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(run_dir.join("bundle.manifest.json"))?)?;
     let entry = manifest
         .files
         .iter()
         .find(|file| file.path == "packet.md")
-        .expect("internal bundle should include packet.md");
-    assert_eq!(entry.bytes, packet.len() as u64);
-    assert_eq!(entry.sha256, hex::encode(Sha256::digest(&packet)));
+        .context("internal bundle should include packet.md")?;
+    anyhow::ensure!(
+        entry.bytes == u64::try_from(packet.len())?,
+        "stale packet size"
+    );
+    anyhow::ensure!(
+        entry.sha256 == hex::encode(Sha256::digest(&packet)),
+        "stale packet digest"
+    );
+    Ok(())
 }
 
-fn assert_intake_artifacts(run_dir: &Path) {
+fn check_intake_artifacts(run_dir: &Path) -> anyhow::Result<()> {
     for artifact in [
         "packet.md",
         "ledger.events.jsonl",
@@ -235,12 +244,12 @@ fn assert_intake_artifacts(run_dir: &Path) {
         "intake.report.md",
         "intake.report.json",
     ] {
-        assert!(
-            run_dir.join(artifact).exists(),
+        anyhow::ensure!(
+            run_dir.join(artifact).is_file(),
             "golden intake run should write {artifact}"
         );
     }
-    assert_intake_packet_checksum(run_dir);
+    check_intake_packet_checksum(run_dir)
 }
 
 fn assert_intake_report_schema_contract(report_json: &serde_json::Value) {
@@ -3211,7 +3220,7 @@ fn no_argument_home_is_read_only_and_useful_before_and_after_setup() -> CliTestR
 }
 
 #[test]
-fn update_rebuilds_packet_and_compares_against_prior_run() -> CliTestResult {
+fn update_rebuilds_packet_and_compares_against_prior_run() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let out = tmp.path().join("out");
     let out_arg = out.to_string_lossy().to_string();
@@ -3233,12 +3242,12 @@ fn update_rebuilds_packet_and_compares_against_prior_run() -> CliTestResult {
     assert!(stdout.contains("Packet quality diff:"));
     assert!(stdout.contains("Next:"));
     let runs = all_run_dirs(&out);
-    assert!(
+    anyhow::ensure!(
         runs.len() >= 2,
         "update should create a new run alongside the prior packet"
     );
     for run_dir in runs {
-        assert_intake_packet_checksum(&run_dir);
+        check_intake_packet_checksum(&run_dir)?;
     }
     assert_ne!(before_update, file_tree_manifest(tmp.path()));
     Ok(())
@@ -10659,8 +10668,8 @@ user = "octo"
 }
 
 #[test]
-fn golden_intake_manual_only_success_is_review_ready() {
-    let tmp = TempDir::new().unwrap();
+fn golden_intake_manual_only_success_is_review_ready() -> CliTestResult {
+    let tmp = TempDir::new()?;
     let out = tmp.path().join("out");
     write_manual_events(&tmp.path().join("manual_events.yaml"));
 
@@ -10715,7 +10724,7 @@ user = "octo"
     assert!(stdout.contains("shiplog open packet --out"));
 
     let run_dir = first_run_dir(&out);
-    assert_intake_artifacts(&run_dir);
+    check_intake_artifacts(&run_dir)?;
     assert_ledger_event_count(&run_dir, 1);
 
     let (report_md, report_json) = assert_golden_intake_report(&run_dir, "Ready for review");
@@ -10814,6 +10823,7 @@ user = "octo"
     let coverage = std::fs::read_to_string(run_dir.join("coverage.manifest.json")).unwrap();
     assert!(coverage.contains("\"Complete\""));
     assert!(coverage.contains("\"manual\""));
+    Ok(())
 }
 
 #[test]
@@ -11032,8 +11042,8 @@ user = "octo"
 }
 
 #[test]
-fn golden_intake_all_source_fixture_surfaces_every_source_without_network() {
-    let tmp = TempDir::new().unwrap();
+fn golden_intake_all_source_fixture_surfaces_every_source_without_network() -> CliTestResult {
+    let tmp = TempDir::new()?;
     let out = tmp.path().join("out");
     let events_path = tmp.path().join("all-source.events.jsonl");
     let coverage_path = tmp.path().join("all-source.coverage.json");
@@ -11092,7 +11102,7 @@ coverage = "./all-source.coverage.json"
     assert!(stdout.contains("shiplog open packet --out"));
 
     let run_dir = first_run_dir(&out);
-    assert_intake_artifacts(&run_dir);
+    check_intake_artifacts(&run_dir)?;
     assert_ledger_event_count(&run_dir, 8);
     let (report_md, report_json) = assert_golden_intake_report(&run_dir, "Ready for review");
     assert!(report_md.contains("- JSON: 8 events"));
@@ -11160,6 +11170,7 @@ coverage = "./all-source.coverage.json"
             "golden all-source intake coverage should preserve {source}"
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -11478,8 +11489,8 @@ user = "Tester"
 }
 
 #[test]
-fn golden_intake_manager_share_missing_key_fails_closed() {
-    let tmp = TempDir::new().unwrap();
+fn golden_intake_manager_share_missing_key_fails_closed() -> CliTestResult {
+    let tmp = TempDir::new()?;
     let out = tmp.path().join("out");
 
     shiplog_cmd()
@@ -11495,7 +11506,7 @@ fn golden_intake_manager_share_missing_key_fails_closed() {
         .stdout(predicate::str::contains("Packet readiness: Needs evidence"));
 
     let run_dir = first_run_dir(&out);
-    assert_intake_artifacts(&run_dir);
+    check_intake_artifacts(&run_dir)?;
     let (report_md, report_json) = assert_golden_intake_report(&run_dir, "Needs evidence");
     assert!(report_md.contains("Packet readiness: **Needs evidence**"));
     assert!(
@@ -11547,6 +11558,7 @@ fn golden_intake_manager_share_missing_key_fails_closed() {
         !run_dir.join("profiles/public/packet.md").exists(),
         "public share verify should not write a packet without a key"
     );
+    Ok(())
 }
 
 #[test]
@@ -18184,7 +18196,7 @@ fn share_public_with_explicit_key_can_write_zip() {
 }
 
 #[test]
-fn share_manager_then_public_preserves_internal_packet_and_both_manifests() -> CliTestResult {
+fn share_manager_then_public_preserves_internal_packet_and_both_manifests() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let out = tmp.path().join("out");
     for file in ["ledger.events.jsonl", "coverage.manifest.json"] {
@@ -18194,7 +18206,10 @@ fn share_manager_then_public_preserves_internal_packet_and_both_manifests() -> C
     let run_dir = first_run_dir(&out);
     let internal_path = run_dir.join("packet.md");
     let internal = std::fs::read_to_string(&internal_path)?;
-    assert!(internal.starts_with("# Packet Readiness"));
+    anyhow::ensure!(
+        internal.starts_with("# Packet Readiness"),
+        "missing packet readiness"
+    );
 
     let share = |profile: &str| {
         shiplog_cmd()
@@ -18205,16 +18220,28 @@ fn share_manager_then_public_preserves_internal_packet_and_both_manifests() -> C
             .success();
     };
     share("manager");
-    assert_eq!(std::fs::read_to_string(&internal_path)?, internal);
+    anyhow::ensure!(
+        std::fs::read_to_string(&internal_path)? == internal,
+        "share rewrote internal packet"
+    );
     let manager_path = run_dir.join("profiles/manager/packet.md");
     let manager = std::fs::read_to_string(&manager_path)?;
     assert_packet_uses_summary_appendix(&manager);
 
     share("public");
     let public = std::fs::read_to_string(run_dir.join("profiles/public/packet.md"))?;
-    assert!(!public.contains("## Appendix:"));
-    assert_eq!(std::fs::read_to_string(&manager_path)?, manager);
-    assert_eq!(std::fs::read_to_string(&internal_path)?, internal);
+    anyhow::ensure!(
+        !public.contains("## Appendix:"),
+        "public packet includes appendix"
+    );
+    anyhow::ensure!(
+        std::fs::read_to_string(&manager_path)? == manager,
+        "public export rewrote manager packet"
+    );
+    anyhow::ensure!(
+        std::fs::read_to_string(&internal_path)? == internal,
+        "share rewrote internal packet"
+    );
 
     for profile in ["manager", "public"] {
         shiplog_cmd()
@@ -18236,13 +18263,17 @@ fn share_manager_then_public_preserves_internal_packet_and_both_manifests() -> C
 }
 
 #[test]
-fn share_zip_accepts_equivalent_timestamps_and_omitted_optional_fields() -> CliTestResult {
+fn share_zip_accepts_equivalent_timestamps_and_omitted_optional_fields() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let run = collect_json_into(tmp.path());
     let path = run.join("coverage.manifest.json");
     let mut coverage: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    coverage["generated_at"] = "2026-01-01T00:00:00+00:00".into();
-    coverage["slices"][0]
+    *coverage
+        .get_mut("generated_at")
+        .context("fixture timestamp")? = "2026-01-01T00:00:00+00:00".into();
+    coverage
+        .pointer_mut("/slices/0")
+        .context("first slice")?
         .as_object_mut()
         .context("fixture coverage slice")?
         .remove("incomplete_results");
@@ -18263,18 +18294,28 @@ fn share_zip_accepts_equivalent_timestamps_and_omitted_optional_fields() -> CliT
         ])
         .assert()
         .success();
-    assert!(tmp.path().join("run_fixture.manager.zip").is_file());
-    assert_eq!(std::fs::read(path)?, original);
+    anyhow::ensure!(
+        tmp.path().join("run_fixture.manager.zip").is_file(),
+        "missing manager ZIP"
+    );
+    anyhow::ensure!(
+        std::fs::read(path)? == original,
+        "sharing changed the original coverage"
+    );
     Ok(())
 }
 
 #[test]
-fn share_zip_does_not_export_unrecognized_coverage_fields() -> CliTestResult {
+fn share_zip_does_not_export_unrecognized_coverage_fields() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let run = collect_json_into(tmp.path());
     let path = run.join("coverage.manifest.json");
     let mut coverage: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    coverage["slices"][0]["private_note"] = "internal only".into();
+    coverage
+        .pointer_mut("/slices/0")
+        .and_then(serde_json::Value::as_object_mut)
+        .context("fixture coverage slice")?
+        .insert("private_note".into(), "internal only".into());
     std::fs::write(path, serde_json::to_vec(&coverage)?)?;
     let before = file_tree_manifest(tmp.path());
 
@@ -18295,7 +18336,10 @@ fn share_zip_does_not_export_unrecognized_coverage_fields() -> CliTestResult {
         .stderr(predicate::str::contains(
             "coverage.manifest.json contains unrecognized fields",
         ));
-    assert_eq!(before, file_tree_manifest(tmp.path()));
+    anyhow::ensure!(
+        before == file_tree_manifest(tmp.path()),
+        "rejected export changed the run"
+    );
     Ok(())
 }
 
