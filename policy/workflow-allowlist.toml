@@ -10,6 +10,7 @@ status = "advisory"
 #   - every workflow file has an entry,
 #   - declared external_actions match the actual uses: lines,
 #   - secrets_used matches the actual ${{ secrets.* }} references.
+# An entry with `repository_role` replaces the shared entry in that repository.
 # See docs/FILE_POLICY.md.
 
 [[entry]]
@@ -28,8 +29,8 @@ expires = "permanent"
 [[entry]]
 path = ".github/workflows/source-automation-guard.yml"
 owner = "repo-infra/release"
-reason = "Source-side fail-closed guard for routine Dependabot and Factory Droid product PRs. It runs only in canonical source, reads pull-request metadata without checkout, and leaves remediation in shiplog-swarm."
-permissions = ["contents:read", "pull-requests:read"]
+reason = "Manual rehearsal of actor classification on swarm. No PR triggers, checkout or token permissions."
+permissions = []
 secrets_used = []
 external_actions = []
 created = "2026-08-02"
@@ -319,4 +320,97 @@ external_actions = [
   "EffortlessMetrics/droid-action-safe@7c1377ccbacddc95560d1570547a5baa51de01ec",
 ]
 created = "2026-05-09"
+expires = "permanent"
+
+# Canonical source keeps its own copy of these workflows (see
+# policy/source-only-paths.toml). Each entry below replaces the shared entry for
+# the same path when policy/automation-authority.toml pins the source role.
+
+[[entry]]
+path = ".github/workflows/source-automation-guard.yml"
+repository_role = "source"
+owner = "repo-infra/release"
+reason = "Source reads PR metadata to reject routine Dependabot and Factory Droid PRs. Also permits synthetic actor checks without checking out PR code."
+permissions = ["contents:read", "pull-requests:read"]
+secrets_used = []
+external_actions = []
+created = "2026-12-25"
+expires = "permanent"
+
+[[entry]]
+path = ".github/workflows/release.yml"
+repository_role = "source"
+owner = "release/ci"
+reason = "Source release-writer pipeline; proves one immutable four-platform candidate before creating or updating a draft GitHub Release. Public release, package publication, signing, and notarization remain explicit human-authorized actions."
+permissions = ["contents:read", "contents:write"]
+secrets_used = ["GITHUB_TOKEN"]
+external_actions = [
+  "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+  "dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c",
+  "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+  "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+  "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+  "Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+  "taiki-e/install-action@cb33e69fad06166ca28a42b2575e4dadabf62ee8",
+  "softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228",
+]
+created = "2026-12-24"
+expires = "permanent"
+
+[[entry]]
+path = ".github/workflows/security.yml"
+repository_role = "source"
+owner = "release/ci"
+reason = "Source copy of the standalone cargo-deny lane; read-only with swarm remediation handoff."
+permissions = ["contents:read"]
+secrets_used = []
+external_actions = [
+  "actions/checkout@v7.0.0",
+  "dtolnay/rust-toolchain@stable",
+  "taiki-e/install-action@v2",
+]
+duplicate_of_lane = "lane.ci_deny"
+created = "2026-12-24"
+expires = "permanent"
+
+[[entry]]
+path = ".github/workflows/droid.yml"
+repository_role = "source"
+owner = "policy"
+reason = "Source copy of the @droid mention handler; publishes comments without identity or content writes."
+permissions = ["contents:read", "pull-requests:write", "issues:write", "actions:read"]
+secrets_used = ["MINIMAX_API_KEY", "FACTORY_API_KEY"]
+external_actions = [
+  "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
+  "EffortlessMetrics/droid-action-safe@7c1377ccbacddc95560d1570547a5baa51de01ec",
+]
+created = "2026-12-24"
+expires = "permanent"
+
+[[entry]]
+path = ".github/workflows/droid-review.yml"
+repository_role = "source"
+owner = "policy"
+reason = "Source copy of Droid auto-review; publishes reviews without content writes."
+permissions = ["contents:read", "pull-requests:write", "issues:write", "actions:read"]
+secrets_used = ["MINIMAX_API_KEY", "FACTORY_API_KEY"]
+external_actions = [
+  "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
+  "EffortlessMetrics/droid-action-safe@7c1377ccbacddc95560d1570547a5baa51de01ec",
+]
+created = "2026-12-24"
+expires = "permanent"
+
+[[entry]]
+path = ".github/workflows/droid-security-scan.yml"
+repository_role = "source"
+owner = "policy"
+reason = "Source copy of the weekly Droid security scan; read-only verification."
+permissions = ["contents:read", "actions:read"]
+secrets_used = ["MINIMAX_API_KEY", "FACTORY_API_KEY"]
+external_actions = [
+  "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
+  "EffortlessMetrics/droid-action-safe@7c1377ccbacddc95560d1570547a5baa51de01ec",
+]
+created = "2026-12-24"
 expires = "permanent"

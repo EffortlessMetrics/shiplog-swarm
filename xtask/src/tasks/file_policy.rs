@@ -27,6 +27,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use super::automation_authority::{RepositoryRole, pinned_role};
 use crate::policy;
 
 #[derive(Debug, Clone, Copy)]
@@ -369,25 +370,53 @@ pub fn check_executable_files(workspace_root: &Path, mode: Mode) -> Result<()> {
 // check-workflows
 // ────────────────────────────────────────────────────────────────────────
 
+/// A path has at most one shared entry and one override per role. Validate
+/// selectors for both repositories even when checking only the current one.
+fn workflow_entries_by_path<'a>(
+    workspace_root: &Path,
+    entries: &'a [toml::Value],
+) -> Result<std::collections::BTreeMap<String, &'a toml::Table>> {
+    let pinned = entries
+        .iter()
+        .any(|entry| entry.get("repository_role").is_some())
+        .then(|| pinned_role(workspace_root))
+        .transpose()?;
+    let mut selectors = BTreeSet::new();
+    let mut selected = std::collections::BTreeMap::new();
+    for entry in entries {
+        let table = entry.as_table().context("workflow entry must be a table")?;
+        let path = table
+            .get("path")
+            .and_then(toml::Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+            .context("workflow entry requires a path")?;
+        let role = table
+            .get("repository_role")
+            .map(|value| value.as_str().context("repository_role must be a string"))
+            .transpose()?;
+        if !selectors.insert((path, role)) {
+            bail!("duplicate workflow entry for {path:?} and role {role:?}");
+        }
+        if let Some(role) = role {
+            if Some(RepositoryRole::parse(role)?) == pinned {
+                selected.insert(path.to_owned(), table);
+            }
+        } else {
+            selected.entry(path.to_owned()).or_insert(table);
+        }
+    }
+    Ok(selected)
+}
+
 pub fn check_workflows(workspace_root: &Path, mode: Mode) -> Result<()> {
     let policy_dir = policy::policy_dir(workspace_root);
     let table = load_policy_table(&policy_dir, "workflow-allowlist.toml")?;
     let entries = table
         .get("entry")
-        .and_then(|v| v.as_array())
-        .cloned()
+        .and_then(toml::Value::as_array)
+        .map(Vec::as_slice)
         .unwrap_or_default();
-
-    // Map allowlist entries by path.
-    let mut allow_by_path: std::collections::BTreeMap<String, &toml::Table> =
-        std::collections::BTreeMap::new();
-    for entry in &entries {
-        if let Some(t) = entry.as_table()
-            && let Some(path) = t.get("path").and_then(|p| p.as_str())
-        {
-            allow_by_path.insert(path.to_string(), t);
-        }
-    }
+    let allow_by_path = workflow_entries_by_path(workspace_root, entries)?;
 
     // Inventory actual workflow files.
     let workflows_dir = workspace_root.join(".github").join("workflows");
@@ -927,6 +956,78 @@ created = "2026-05-09"
         let findings = workflow_shell_context_findings(".github/workflows/test.yml", text);
 
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn workflow_entries_reject_ambiguous_or_malformed_selectors() -> Result<()> {
+        const ENTRY: &str = "[[entry]]\npath = \".github/workflows/ci.yml\"\n";
+        let authority = include_str!("../../../policy/automation-authority.toml");
+        for extra in [
+            ENTRY.to_owned(),
+            format!("{ENTRY}repository_role = 'source'\n{ENTRY}repository_role = 'source'\n"),
+            format!("{ENTRY}repository_role = 'other'\n"),
+            format!("{ENTRY}repository_role = 42\n"),
+            "[[entry]]\nrepository_role = 'source'\n".to_owned(),
+        ] {
+            let ledger = format!("{ENTRY}{extra}");
+            let dir = fixture(&[
+                ("policy/workflow-allowlist.toml", ledger.as_str()),
+                ("policy/automation-authority.toml", authority),
+                (".github/workflows/ci.yml", "jobs: {}\n"),
+            ]);
+            anyhow::ensure!(
+                check_workflows(dir.path(), Mode::BlockingAllowlist).is_err(),
+                "accepted ambiguous workflow metadata: {extra}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Promotion keeps the source copy of a source-only workflow but takes the
+    /// shared ledger, so one ledger has to describe both copies.
+    #[test]
+    fn check_workflows_selects_entry_for_pinned_repository_role() -> Result<()> {
+        let ledger = r#"
+[[entry]]
+path = ".github/workflows/release.yml"
+external_actions = ["actions/cache@v6"]
+
+[[entry]]
+path = ".github/workflows/release.yml"
+repository_role = "source"
+external_actions = ["actions/cache@1111111"]
+"#;
+        let authority = include_str!("../../../policy/automation-authority.toml");
+        for (role, pin, passes) in [
+            ("swarm", "v6", true),
+            ("swarm", "1111111", false),
+            ("source", "1111111", true),
+            ("source", "v6", false),
+        ] {
+            let authority = authority
+                .lines()
+                .map(|line| {
+                    if line.starts_with("repository_role") {
+                        format!("repository_role = \"{role}\"")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let workflow =
+                format!("jobs:\n  build:\n    steps:\n      - uses: actions/cache@{pin}\n");
+            let dir = fixture(&[
+                ("policy/workflow-allowlist.toml", ledger),
+                ("policy/automation-authority.toml", authority.as_str()),
+                (".github/workflows/release.yml", workflow.as_str()),
+            ]);
+            anyhow::ensure!(
+                check_workflows(dir.path(), Mode::BlockingAllowlist).is_ok() == passes,
+                "{role} checkout using actions/cache@{pin} should pass: {passes}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

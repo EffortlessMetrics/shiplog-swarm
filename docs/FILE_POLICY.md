@@ -147,6 +147,15 @@ external_actions = [
 same-repo branches. A new `uses:` line or self-hosted admission change in any
 workflow is a policy event, not just a code change.
 
+Workflows listed in `policy/source-only-paths.toml` differ between
+`shiplog-swarm` and canonical source, while this ledger is promoted unchanged.
+Give each such workflow a second entry with `repository_role = "source"`.
+It replaces the shared entry only where `policy/automation-authority.toml`
+pins that role. Keep a single shared entry and at most one entry per role for
+each path. The checker rejects duplicate selectors and unknown roles in both
+repositories. Update the source entry on swarm when the source workflow's
+permissions, secrets or action pins change.
+
 ## Network and process scopes
 
 Two narrower ledgers:
