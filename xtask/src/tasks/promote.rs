@@ -129,41 +129,10 @@ struct PendingPromotion {
     deferred_receipt_carry: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct SourceBranchProtection {
-    required_status_checks: Option<RequiredStatusChecks>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RequiredStatusChecks {
-    #[serde(default)]
-    contexts: Vec<String>,
-    #[serde(default)]
-    checks: Vec<RequiredCheck>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RequiredCheck {
-    context: String,
-}
-
 trait PromotePort {
     fn git_output(&self, workspace_root: &Path, args: &[&str]) -> Result<String>;
     fn git_status(&self, workspace_root: &Path, args: &[&str]) -> Result<()>;
     fn gh_output(&self, args: &[&str]) -> Result<Vec<u8>>;
-    fn source_branch_protection(&self) -> Result<Vec<u8>> {
-        self.gh_output(&[
-            "api",
-            "repos/EffortlessMetrics/shiplog/branches/main/protection",
-        ])
-    }
-    fn source_rulesets(&self) -> Result<Vec<u8>> {
-        self.gh_output(&["api", "repos/EffortlessMetrics/shiplog/rulesets"])
-    }
-    fn source_ruleset(&self, id: &str) -> Result<Vec<u8>> {
-        let path = format!("repos/{SOURCE_REPO}/rulesets/{id}");
-        self.gh_output(&["api", &path])
-    }
     /// `git patch-id --stable` over a patch supplied on stdin.
     fn git_patch_id(&self, patch: &str) -> Result<String> {
         super::transition::system_patch_id(patch)
@@ -604,96 +573,23 @@ fn run_with_port_to(
 }
 
 fn ensure_source_merge_control(port: &impl PromotePort) -> Result<()> {
-    if let Ok(output) = port.source_branch_protection()
-        && let Ok(protection) = serde_json::from_slice::<SourceBranchProtection>(&output)
-        && protection.required_status_checks.is_some_and(|checks| {
-            checks
-                .contexts
-                .iter()
-                .any(|context| context == SOURCE_AUTOMATION_GUARD_CHECK)
-                || checks
-                    .checks
-                    .iter()
-                    .any(|check| check.context == SOURCE_AUTOMATION_GUARD_CHECK)
-        })
-    {
-        return Ok(());
-    }
+    use super::source_merge_control::{LegacyProtection, active_rules, legacy_protection};
 
-    let rulesets = port
-        .source_rulesets()
-        .context("promote: inspect source main rulesets before execution")?;
-    if !rulesets_require_source_guard(&rulesets)?
-        && let Some(id) = active_source_ruleset_id(&rulesets)?
-    {
-        let detail = port
-            .source_ruleset(&id)
-            .with_context(|| format!("promote: inspect source ruleset {id}"))?;
-        let detail: serde_json::Value =
-            serde_json::from_slice(&detail).context("promote: parse source ruleset detail")?;
-        let detail = serde_json::to_vec(&serde_json::Value::Array(vec![detail]))
-            .context("promote: encode source ruleset detail")?;
-        ensure!(
-            rulesets_require_source_guard(&detail)?,
-            "promote: source main branch protection or ruleset does not require `{SOURCE_AUTOMATION_GUARD_CHECK}`; configure the source merge-control boundary before executing promotion"
-        );
-        return Ok(());
-    }
+    let read = |args: &[&str]| port.gh_output(args);
+    let legacy = legacy_protection(read)
+        .context("promote: inspect source main protection before execution")?;
+    let legacy_guard = matches!(legacy, LegacyProtection::Present(protection)
+        if protection.checks.contains(SOURCE_AUTOMATION_GUARD_CHECK));
     ensure!(
-        rulesets_require_source_guard(&rulesets)?,
+        legacy_guard
+            || active_rules(read)
+                .context("promote: inspect active rules for source main before execution")?
+                .protection
+                .checks
+                .contains(SOURCE_AUTOMATION_GUARD_CHECK),
         "promote: source main branch protection or ruleset does not require `{SOURCE_AUTOMATION_GUARD_CHECK}`; configure the source merge-control boundary before executing promotion"
     );
     Ok(())
-}
-
-fn active_source_ruleset_id(output: &[u8]) -> Result<Option<String>> {
-    let rulesets: Vec<serde_json::Value> =
-        serde_json::from_slice(output).context("promote: parse source repository rulesets")?;
-    Ok(rulesets.iter().find_map(|ruleset| {
-        let matches = ruleset.get("name").and_then(serde_json::Value::as_str) == Some("main")
-            && ruleset.get("target").and_then(serde_json::Value::as_str) == Some("branch")
-            && ruleset
-                .get("enforcement")
-                .and_then(serde_json::Value::as_str)
-                == Some("active");
-        matches.then(|| {
-            ruleset
-                .get("id")
-                .and_then(serde_json::Value::as_i64)
-                .map(|id| id.to_string())
-        })?
-    }))
-}
-
-fn rulesets_require_source_guard(output: &[u8]) -> Result<bool> {
-    let rulesets: Vec<serde_json::Value> =
-        serde_json::from_slice(output).context("promote: parse source repository rulesets")?;
-    Ok(rulesets.iter().any(|ruleset| {
-        ruleset.get("name").and_then(serde_json::Value::as_str) == Some("main")
-            && ruleset.get("target").and_then(serde_json::Value::as_str) == Some("branch")
-            && ruleset
-                .get("enforcement")
-                .and_then(serde_json::Value::as_str)
-                == Some("active")
-            && ruleset
-                .get("rules")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|rules| {
-                    rules.iter().any(|rule| {
-                        rule.get("type").and_then(serde_json::Value::as_str)
-                            == Some("required_status_checks")
-                            && rule
-                                .pointer("/parameters/required_status_checks")
-                                .and_then(serde_json::Value::as_array)
-                                .is_some_and(|checks| {
-                                    checks.iter().any(|check| {
-                                        check.get("context").and_then(serde_json::Value::as_str)
-                                            == Some(SOURCE_AUTOMATION_GUARD_CHECK)
-                                    })
-                                })
-                    })
-                })
-    }))
 }
 
 /// Machine-readable receipt for `--verify-only`: confirms that an exact swarm
@@ -2561,8 +2457,7 @@ mod tests {
     struct StubPort {
         gh: RefCell<VecDeque<std::result::Result<Vec<u8>, String>>>,
         source_protection: RefCell<Option<std::result::Result<Vec<u8>, String>>>,
-        source_rulesets: RefCell<Option<std::result::Result<Vec<u8>, String>>>,
-        source_ruleset_detail: RefCell<Option<std::result::Result<Vec<u8>, String>>>,
+        source_rules: RefCell<Option<std::result::Result<Vec<u8>, String>>>,
         gh_calls: RefCell<Vec<Vec<String>>>,
         git_mutations: RefCell<Vec<Vec<String>>>,
         remote_target: Option<String>,
@@ -2617,47 +2512,25 @@ mod tests {
             self.gh_calls
                 .borrow_mut()
                 .push(args.iter().map(|arg| (*arg).to_string()).collect());
-            match self.gh.borrow_mut().pop_front() {
-                Some(Ok(output)) => Ok(output),
-                Some(Err(message)) => bail!("stub gh: {message}"),
-                None => bail!("stub gh response queue exhausted"),
-            }
-        }
-
-        fn source_branch_protection(&self) -> Result<Vec<u8>> {
-            self.gh_calls.borrow_mut().push(vec![
-                "api".to_string(),
-                "repos/EffortlessMetrics/shiplog/branches/main/protection".to_string(),
-            ]);
-            match self.source_protection.borrow_mut().take() {
-                Some(Ok(output)) => Ok(output),
-                Some(Err(message)) => bail!("stub source protection: {message}"),
-                None => bail!("stub source protection response exhausted"),
-            }
-        }
-
-        fn source_rulesets(&self) -> Result<Vec<u8>> {
-            self.gh_calls.borrow_mut().push(vec![
-                "api".to_string(),
-                "repos/EffortlessMetrics/shiplog/rulesets".to_string(),
-            ]);
-            match self.source_rulesets.borrow_mut().take() {
-                Some(Ok(output)) => Ok(output),
-                Some(Err(message)) => bail!("stub source rulesets: {message}"),
-                None => bail!("stub source rulesets response exhausted"),
-            }
-        }
-
-        fn source_ruleset(&self, _id: &str) -> Result<Vec<u8>> {
-            self.gh_calls.borrow_mut().push(vec![
-                "api".to_string(),
-                "repos/EffortlessMetrics/shiplog/rulesets/12681248".to_string(),
-            ]);
-            match self.source_ruleset_detail.borrow_mut().take() {
-                Some(Ok(output)) => Ok(output),
-                Some(Err(message)) => bail!("stub source ruleset detail: {message}"),
-                None => bail!("stub source ruleset detail response exhausted"),
-            }
+            let result = match args {
+                [
+                    "api",
+                    "repos/EffortlessMetrics/shiplog/branches/main/protection",
+                ] => self.source_protection.borrow_mut().take(),
+                [
+                    "api",
+                    "repos/EffortlessMetrics/shiplog/rules/branches/main",
+                    "--paginate",
+                    "--slurp",
+                ] => self.source_rules.borrow_mut().take(),
+                ["api", path, ..] if path.contains("/rules") || path.ends_with("/protection") => {
+                    bail!("unexpected source merge-control request: {args:?}");
+                }
+                _ => self.gh.borrow_mut().pop_front(),
+            };
+            result
+                .context("stub gh response queue exhausted")?
+                .map_err(|message| anyhow::anyhow!("stub gh: {message}"))
         }
     }
 
@@ -4036,8 +3909,7 @@ merge-old source-parent another-swarm-head
                 br#"{"required_status_checks":{"contexts":["reject-routine-bot-pr"],"checks":[]}}"#
                     .to_vec(),
             ))),
-            source_rulesets: RefCell::new(Some(Ok(b"[]".to_vec()))),
-            source_ruleset_detail: RefCell::new(Some(Ok(b"{}".to_vec()))),
+            source_rules: RefCell::new(Some(Ok(b"[[]]".to_vec()))),
             git_mutations: RefCell::new(Vec::new()),
             remote_target: None,
             fail_merge_base: false,
@@ -4526,35 +4398,128 @@ merge-old source-parent another-swarm-head
         Ok(())
     }
 
-    #[test]
-    fn source_ruleset_required_guard_replaces_legacy_protection_endpoint() -> Result<()> {
-        let fixture = fixture_git()?;
-        let port = stub_port(&fixture, true, true);
-        *port.source_protection.borrow_mut() =
-            Some(Err("HTTP 404 Branch not protected".to_string()));
-        *port.source_rulesets.borrow_mut() = Some(Ok(
-            br#"[{"id":12681248,"name":"main","target":"branch","enforcement":"active"}]"#.to_vec(),
-        ));
-        *port.source_ruleset_detail.borrow_mut() = Some(Ok(
-            br#"{"id":12681248,"name":"main","target":"branch","enforcement":"active","rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"reject-routine-bot-pr"}]}}]}"#.to_vec(),
-        ));
+    // The effective-rules endpoint omits display names. This guard belongs
+    // to a ruleset called "Protect source" and appears only on page two.
+    const GUARDED_MAIN: &[u8] = br#"[
+      [{"type":"deletion","ruleset_source_type":"Repository","ruleset_source":"EffortlessMetrics/shiplog","ruleset_id":91}],
+      [{
+        "type":"required_status_checks",
+        "ruleset_source_type":"Repository",
+        "ruleset_source":"EffortlessMetrics/shiplog",
+        "ruleset_id":12681248,
+        "parameters":{
+          "strict_required_status_checks_policy":false,
+          "required_status_checks":[{"context":"reject-routine-bot-pr"}]
+        }
+      }]
+    ]"#;
 
-        ensure_source_merge_control(&port)?;
-        ensure!(port.gh_calls.borrow().iter().any(|call| {
-            call.get(1)
-                .is_some_and(|path| path == "repos/EffortlessMetrics/shiplog/rulesets")
-        }));
+    #[test]
+    fn source_ruleset_guard_is_independent_of_its_display_name() -> Result<()> {
+        let fixture = fixture_git()?;
+        for legacy in [
+            Err("gh: Branch not protected (HTTP 404)".to_string()),
+            Ok(br#"{"required_status_checks":{"contexts":["unrelated"],"strict":true}}"#.to_vec()),
+        ] {
+            let port = stub_port(&fixture, true, true);
+            *port.source_protection.borrow_mut() = Some(legacy);
+            *port.source_rules.borrow_mut() = Some(Ok(GUARDED_MAIN.to_vec()));
+            ensure_source_merge_control(&port)?;
+            ensure!(port.source_rules.borrow().is_none());
+            ensure!(port.gh_calls.borrow().len() == 2);
+        }
         Ok(())
     }
 
     #[test]
-    fn source_ruleset_without_guard_is_rejected() -> Result<()> {
-        ensure!(!rulesets_require_source_guard(
-            br#"[{"name":"main","target":"branch","enforcement":"active","rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Shiplog Rust Small Result"}]}}]}]"#,
-        )?);
-        ensure!(!rulesets_require_source_guard(
-            br#"[{"name":"main","target":"branch","enforcement":"disabled","rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"reject-routine-bot-pr"}]}}]}]"#,
-        )?);
+    fn source_ruleset_named_main_for_another_branch_cannot_authorize_promotion() -> Result<()> {
+        let fixture = fixture_git()?;
+        let port = stub_port(&fixture, true, true);
+        *port.source_protection.borrow_mut() =
+            Some(Err("gh: Branch not protected (HTTP 404)".to_string()));
+        // GitHub excludes rules for release branches from the main result.
+        // An applicable rule with a similar check name still cannot authorize it.
+        *port.source_rules.borrow_mut() = Some(Ok(br#"[[{
+            "type":"required_status_checks","ruleset_id":7,
+            "parameters":{"strict_required_status_checks_policy":true,
+                "required_status_checks":[{"context":"reject-routine-bot-pr-extra"}]}
+        }]]"#
+            .to_vec()));
+        let error = ensure_source_merge_control(&port)
+            .err()
+            .context("main is missing its guard")?;
+        ensure!(error.to_string().contains(SOURCE_AUTOMATION_GUARD_CHECK));
+        ensure!(port.source_rules.borrow().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn source_legacy_check_guard_needs_no_rules_request() -> Result<()> {
+        let fixture = fixture_git()?;
+        let port = stub_port(&fixture, true, true);
+        *port.source_protection.borrow_mut() = Some(Ok(br#"{
+            "required_status_checks":{"checks":[{"context":"reject-routine-bot-pr","app_id":42}]}
+        }"#
+        .to_vec()));
+        ensure_source_merge_control(&port)?;
+        ensure!(port.gh_calls.borrow().len() == 1);
+        ensure!(port.source_rules.borrow().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn execution_rejects_unavailable_merge_control_before_mutation() -> Result<()> {
+        let fixture = fixture_git()?;
+        let absent = || Err("gh: Branch not protected (HTTP 404)".to_string());
+        let incomplete = br#"[[{
+            "type":"required_status_checks","ruleset_id":7,
+            "parameters":{"strict_required_status_checks_policy":false,
+                "required_status_checks":[{"context":"reject-routine-bot-pr"}]}
+        }],null]"#;
+        for (legacy, rules, reason) in [
+            (
+                Err("HTTP 403".to_string()),
+                Ok(GUARDED_MAIN.to_vec()),
+                "HTTP 403",
+            ),
+            (
+                Ok(br#"{"required_status_checks":{}}"#.to_vec()),
+                Ok(GUARDED_MAIN.to_vec()),
+                "incomplete required checks",
+            ),
+            (absent(), Err("HTTP 500".to_string()), "HTTP 500"),
+            (
+                absent(),
+                Ok(incomplete.to_vec()),
+                "invalid branch rule details",
+            ),
+        ] {
+            let port = stub_port(&fixture, true, true);
+            *port.source_protection.borrow_mut() = Some(legacy);
+            *port.source_rules.borrow_mut() = Some(rules);
+            let mut inputs = fixture_inputs(&fixture);
+            inputs.dry_run = false;
+            let error = run_with_port(&port, inputs)
+                .err()
+                .context("expected unavailable source protection rejection")?;
+            ensure!(format!("{error:#}").contains(reason), "{error:#}");
+            ensure!(port.git_mutations.borrow().is_empty());
+            ensure!(
+                !port
+                    .gh_calls
+                    .borrow()
+                    .iter()
+                    .any(|call| matches!(call.get(1).map(String::as_str), Some("create" | "edit")))
+            );
+            ensure!(overlay_children(fixture.dir.path())?.is_empty());
+            ensure!(
+                !fixture
+                    .dir
+                    .path()
+                    .join("target/source-of-truth/promote-receipt.json")
+                    .exists()
+            );
+        }
         Ok(())
     }
 
@@ -4817,8 +4782,7 @@ merge-old source-parent another-swarm-head
                 br#"{"required_status_checks":{"contexts":["reject-routine-bot-pr"],"checks":[]}}"#
                     .to_vec(),
             ))),
-            source_rulesets: RefCell::new(Some(Ok(b"[]".to_vec()))),
-            source_ruleset_detail: RefCell::new(Some(Ok(b"{}".to_vec()))),
+            source_rules: RefCell::new(Some(Ok(b"[[]]".to_vec()))),
             gh_calls: RefCell::new(Vec::new()),
             git_mutations: RefCell::new(Vec::new()),
             remote_target: None,

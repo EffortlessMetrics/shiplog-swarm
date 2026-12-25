@@ -22,4 +22,5 @@ pub mod promote;
 pub mod promotion_body;
 pub mod promotion_state;
 pub mod repo_contract_report;
+mod source_merge_control;
 pub mod transition;

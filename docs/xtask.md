@@ -295,6 +295,11 @@ requiring the exact `reject-routine-bot-pr` Source Automation Guard check.
 Missing protection, malformed protection data, or a missing required guard
 stops the command before it creates an overlay, writes a receipt, pushes a
 branch, or opens/edits a PR.
+
+When legacy protection does not require the guard or returns 404, the
+command checks every page of effective rules for source `main`. A ruleset
+display name alone cannot establish which branches it covers.
+
 `--dry-run` remains read-only and can be used to prepare the deterministic plan
 while that external merge-control setting is pending. The command never merges,
 squashes, tags, publishes, or deploys. Open the generated PR with a regular

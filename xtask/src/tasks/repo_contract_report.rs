@@ -2224,164 +2224,42 @@ fn source_protection_unavailable(notes: Vec<String>) -> SourceBranchProtectionRe
 fn inspect_source_protection_with(
     gh: impl Fn(&[&str]) -> Result<Vec<u8>, String>,
 ) -> SourceBranchProtectionReport {
-    let path = format!("repos/{SOURCE_REPO}/branches/{SOURCE_BRANCH}/protection");
-    let detail = match gh(&["api", &path]) {
-        Ok(output) => {
-            return match serde_json::from_slice::<serde_json::Value>(&output) {
-                Ok(value) if value.is_object() => source_branch_protection_from_json(value),
-                _ => source_protection_unavailable(vec![format!(
-                    "gh api {path} did not return a JSON protection object"
-                )]),
-            };
-        }
-        Err(detail) => detail,
-    };
+    use super::source_merge_control::{LegacyProtection, active_rules, legacy_protection};
 
-    let legacy_note = format!("gh api {path} failed: {detail}");
-    // A forbidden or failed legacy read gives no evidence of absence. Never
-    // infer its result from a different endpoint's HTTP status.
-    let absent = match detail.split_once("HTTP ") {
-        Some((_, code)) => code.split(|c: char| !c.is_ascii_digit()).next() == Some("404"),
-        None => detail.contains("Branch not protected"),
-    };
-    if !absent {
-        return source_protection_unavailable(vec![legacy_note]);
-    }
-
-    // GitHub supplies the effective details across all matching rulesets.
-    // A ruleset name or list summary alone cannot tell us what governs main.
-    let rules_path = format!("repos/{SOURCE_REPO}/rules/branches/{SOURCE_BRANCH}");
-    let result = gh(&["api", &rules_path, "--paginate", "--slurp"])
-        .map_err(anyhow::Error::msg)
-        .and_then(|output| source_branch_protection_from_rules(&output, &legacy_note));
-    match result {
-        Ok(report) => report,
-        Err(err) => source_protection_unavailable(vec![
-            legacy_note,
-            format!("gh api {rules_path} failed: {err:#}"),
-        ]),
-    }
-}
-
-fn source_branch_protection_from_json(value: serde_json::Value) -> SourceBranchProtectionReport {
-    let actual_required_status_checks = value
-        .pointer("/required_status_checks/contexts")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let strict_required_status_checks = value
-        .pointer("/required_status_checks/strict")
-        .and_then(serde_json::Value::as_bool);
-    let enforce_admins = value
-        .pointer("/enforce_admins/enabled")
-        .and_then(serde_json::Value::as_bool);
-    let allow_force_pushes = value
-        .pointer("/allow_force_pushes/enabled")
-        .and_then(serde_json::Value::as_bool);
-    let allow_deletions = value
-        .pointer("/allow_deletions/enabled")
-        .and_then(serde_json::Value::as_bool);
-
-    source_branch_protection_from_parts(
-        Some(true),
-        actual_required_status_checks,
-        strict_required_status_checks,
-        enforce_admins,
-        allow_force_pushes,
-        allow_deletions,
-        Vec::new(),
-    )
-}
-
-#[derive(Deserialize)]
-struct EffectiveBranchRule {
-    ruleset_id: u64,
-    #[serde(flatten)]
-    rule: BranchRule,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum BranchRule {
-    NonFastForward,
-    Deletion,
-    RequiredStatusChecks {
-        parameters: StatusCheckParameters,
-    },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct StatusCheckParameters {
-    strict_required_status_checks_policy: bool,
-    required_status_checks: Vec<RequiredCheck>,
-}
-
-#[derive(Deserialize)]
-struct RequiredCheck {
-    context: String,
-}
-
-fn source_branch_protection_from_rules(
-    output: &[u8],
-    legacy_note: &str,
-) -> Result<SourceBranchProtectionReport> {
-    // --paginate --slurp wraps each returned page in an outer array.
-    // An empty page proves absence; no pages or a partial page do not.
-    let pages: Vec<Vec<EffectiveBranchRule>> =
-        serde_json::from_slice(output).context("invalid branch rule details")?;
-    if pages.is_empty() {
-        bail!("no branch rules pages returned");
-    }
-
-    let mut rulesets = BTreeSet::new();
-    let mut checks = BTreeSet::new();
-    let mut strict = None;
-    let mut allow_force_pushes = true;
-    let mut allow_deletions = true;
-    for entry in pages.into_iter().flatten() {
-        rulesets.insert(entry.ruleset_id);
-        match entry.rule {
-            BranchRule::NonFastForward => allow_force_pushes = false,
-            BranchRule::Deletion => allow_deletions = false,
-            BranchRule::RequiredStatusChecks { parameters } => {
-                strict = Some(
-                    strict.unwrap_or(false) || parameters.strict_required_status_checks_policy,
-                );
-                for check in parameters.required_status_checks {
-                    if check.context.trim().is_empty() {
-                        bail!("ruleset {} has an empty required check", entry.ruleset_id);
-                    }
-                    checks.insert(check.context);
+    let read = |args: &[&str]| gh(args).map_err(anyhow::Error::msg);
+    let (present, protection, notes) = match legacy_protection(read) {
+        Err(err) => return source_protection_unavailable(vec![format!("{err:#}")]),
+        Ok(LegacyProtection::Present(protection)) => (true, protection, Vec::new()),
+        Ok(LegacyProtection::Absent(note)) => {
+            let mut notes = vec![note];
+            let rules = match active_rules(read) {
+                Ok(rules) => rules,
+                Err(err) => {
+                    notes.push(format!("{err:#}"));
+                    return source_protection_unavailable(notes);
                 }
-            }
-            BranchRule::Other => {}
+            };
+            let present = !rules.ids.is_empty();
+            notes.push(if present {
+                format!(
+                    "active ruleset IDs applying to {SOURCE_BRANCH}: {:?}",
+                    rules.ids
+                )
+            } else {
+                format!("no active rules apply to {SOURCE_BRANCH}")
+            });
+            (present, rules.protection, notes)
         }
-    }
-
-    let mut notes = vec![legacy_note.to_string()];
-    let protected = !rulesets.is_empty();
-    notes.push(if protected {
-        format!("active ruleset IDs applying to {SOURCE_BRANCH}: {rulesets:?}")
-    } else {
-        format!("no active rules apply to {SOURCE_BRANCH}")
-    });
-    Ok(source_branch_protection_from_parts(
-        Some(protected),
-        checks.into_iter().collect(),
-        strict,
-        None,
-        protected.then_some(allow_force_pushes),
-        protected.then_some(allow_deletions),
+    };
+    source_branch_protection_from_parts(
+        Some(present),
+        protection.checks.into_iter().collect(),
+        protection.strict,
+        protection.enforce_admins,
+        protection.allow_force_pushes,
+        protection.allow_deletions,
         notes,
-    ))
+    )
 }
 
 fn source_branch_protection_from_parts(
@@ -5393,16 +5271,22 @@ Merge this PR with a regular merge commit; do not squash.
     #[test]
     fn source_branch_protection_reports_present_contract_without_claiming_alignment() -> Result<()>
     {
-        let report = inspect_source_protection_with(|args| {
-            match args {
-            ["api", "repos/EffortlessMetrics/shiplog/branches/main/protection"] => Ok(br#"{
-                "required_status_checks": { "contexts": ["Shiplog Rust Small Result"], "strict": true },
-                "enforce_admins": { "enabled": false },
-                "allow_force_pushes": { "enabled": false },
-                "allow_deletions": { "enabled": false }
-            }"#.to_vec()),
+        let legacy = br#"{
+            "required_status_checks": {
+                "contexts": ["Shiplog Rust Small Result"],
+                "checks": [{"context":"Shiplog Rust Small Result","app_id":42}],
+                "strict": true
+            },
+            "enforce_admins": { "enabled": false },
+            "allow_force_pushes": { "enabled": false },
+            "allow_deletions": { "enabled": false }
+        }"#;
+        let report = inspect_source_protection_with(|args| match args {
+            [
+                "api",
+                "repos/EffortlessMetrics/shiplog/branches/main/protection",
+            ] => Ok(legacy.to_vec()),
             _ => Err("unexpected API call".to_string()),
-        }
         });
 
         anyhow::ensure!(report.status == "protected");
@@ -5418,6 +5302,21 @@ Merge this PR with a regular merge commit; do not squash.
                 .iter()
                 .any(|action| action.contains("required-check set"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn source_branch_protection_malformed_legacy_settings_are_unavailable() -> Result<()> {
+        for data in [
+            "{}",
+            "[]",
+            r#"{"required_status_checks":{"contexts":[false]}}"#,
+        ] {
+            let report = inspect_source_protection_with(|_| Ok(data.as_bytes().to_vec()));
+            anyhow::ensure!(report.status == "unavailable");
+            anyhow::ensure!(report.protection_present.is_none());
+            anyhow::ensure!(report.actual_required_status_checks.is_none());
+        }
         Ok(())
     }
 
