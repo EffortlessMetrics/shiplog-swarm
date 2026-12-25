@@ -633,12 +633,13 @@ fn verify_current_tree_entries(
         );
     }
 
-    if path.self_referential {
+    let exception = if path.self_referential {
         ensure!(
             SELF_REFERENTIAL_PATHS.contains(&path.path.as_str()),
             "self-referential transition path {} is not the promotion manifest or generated current view",
             path.path
         );
+        "self_referential"
     } else {
         ensure!(
             path.disposition == TransitionDisposition::ConvergedAtTarget,
@@ -649,10 +650,12 @@ fn verify_current_tree_entries(
             recorded_source == recorded_swarm,
             "converged_at_target requires identical recorded source and swarm entries"
         );
-    }
+        "converged_at_target"
+    };
     ensure!(
         recorded_source == current_source,
-        "self-referential promotion manifest source entry changed: recorded {:?}, current {:?}",
+        "{exception} transition path {} source entry changed: recorded {:?}, current {:?}",
+        path.path,
         recorded_source,
         current_source
     );
@@ -1457,6 +1460,54 @@ mod tests {
             &[absent_source_transition],
         )?;
         assert!(authority.discard_source.contains_key(CARGO_LOCK));
+        Ok(())
+    }
+
+    #[test]
+    fn changed_source_entry_identifies_the_transition_exception_and_path() -> Result<()> {
+        let recorded = blob_entry("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let changed = blob_entry("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let swarm = blob_entry("cccccccccccccccccccccccccccccccccccccccc");
+        for (path, disposition, exception) in [
+            (
+                GENERATED_REL,
+                TransitionDisposition::MissingInSwarm,
+                "self_referential",
+            ),
+            (
+                "docs/xtask.md",
+                TransitionDisposition::ConvergedAtTarget,
+                "converged_at_target",
+            ),
+        ] {
+            let mut transition = entry(disposition, &[]);
+            let item = transition
+                .path
+                .first_mut()
+                .context("missing transition path")?;
+            item.path = path.to_owned();
+            item.self_referential = disposition == TransitionDisposition::MissingInSwarm;
+            item.resolution = Some(TransitionResolution::DiscardSource);
+            let error = verify_current_tree_entries(
+                item,
+                Some(&recorded),
+                Some(&recorded),
+                Some(&changed),
+                Some(&swarm),
+                Some(&recorded),
+                Some(&recorded),
+            )
+            .err()
+            .with_context(|| format!("accepted a changed source entry for {path}"))?;
+            let message = error.to_string();
+            ensure!(
+                message.contains(&format!(
+                    "{exception} transition path {path} source entry changed"
+                )) && message.contains(&recorded.oid)
+                    && message.contains(&changed.oid),
+                "wrong source entry diagnostic: {message}"
+            );
+        }
         Ok(())
     }
 
