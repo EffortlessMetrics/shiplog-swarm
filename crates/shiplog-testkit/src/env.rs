@@ -65,10 +65,8 @@ mod tests {
         clear_ambient_credentials(&mut command);
 
         assert!(
-            command
-                .get_envs()
-                .any(|(key, value)| key == "GH_CONFIG_DIR"
-                    && value == Some(EMPTY_GH_CONFIG_DIR.as_ref())),
+            command.get_envs().any(|(key, value)| key == "GH_CONFIG_DIR"
+                && value == Some(EMPTY_GH_CONFIG_DIR.as_ref())),
             "gh must not see the developer's own configuration"
         );
     }
