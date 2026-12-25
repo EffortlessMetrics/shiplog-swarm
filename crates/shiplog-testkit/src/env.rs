@@ -26,7 +26,14 @@ pub const AMBIENT_CREDENTIAL_ENV_VARS: &[&str] = &[
     "SHIPLOG_LLM_API_KEY",
 ];
 
+/// `gh` configuration directory for test commands: relative to the command's
+/// working directory and never created, so `gh` finds no logged-in account.
+const EMPTY_GH_CONFIG_DIR: &str = ".shiplog-test-gh-config";
+
 /// Remove every ambient provider credential from `command`.
+///
+/// shiplog falls back to a logged-in `gh` CLI, so clearing variables alone
+/// would let a test query GitHub as the developer running it.
 ///
 /// Call this while building the command. A later `.env(key, value)` still
 /// wins, so a test that needs a specific credential sets it as usual.
@@ -36,6 +43,7 @@ pub fn clear_ambient_credentials(
     for key in AMBIENT_CREDENTIAL_ENV_VARS {
         command.env_remove(key);
     }
+    command.env("GH_CONFIG_DIR", EMPTY_GH_CONFIG_DIR);
     command
 }
 
@@ -49,6 +57,20 @@ mod tests {
     fn covers_both_github_token_variables() {
         assert!(AMBIENT_CREDENTIAL_ENV_VARS.contains(&"GH_TOKEN"));
         assert!(AMBIENT_CREDENTIAL_ENV_VARS.contains(&"GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn clearing_hides_a_logged_in_gh_account() {
+        let mut command = std::process::Command::new(env!("CARGO"));
+        clear_ambient_credentials(&mut command);
+
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "GH_CONFIG_DIR"
+                    && value == Some(EMPTY_GH_CONFIG_DIR.as_ref())),
+            "gh must not see the developer's own configuration"
+        );
     }
 
     #[test]
