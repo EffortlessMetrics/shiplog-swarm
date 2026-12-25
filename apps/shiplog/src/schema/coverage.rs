@@ -122,6 +122,72 @@ pub struct CoverageManifest {
     pub completeness: Completeness,
 }
 
+impl CoverageManifest {
+    /// Result-bearing slices. GitHub records a metadata probe immediately
+    /// before each fetch or subdivision. Keep those probes in the raw receipt
+    /// without counting the same rows twice or treating them as lost events.
+    pub fn result_slices(&self) -> impl Iterator<Item = &CoverageSlice> {
+        self.slices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slice)| (!self.is_paired_probe(i, slice)).then_some(slice))
+    }
+
+    fn is_paired_probe(&self, i: usize, slice: &CoverageSlice) -> bool {
+        self.slices
+            .get(i + 1)
+            .is_some_and(|next| slice.probes(next))
+    }
+
+    /// Include unresolved discrepancies from subdivided probes without
+    /// counting their rows a second time in result totals.
+    pub fn incomplete_slices(&self) -> impl Iterator<Item = &CoverageSlice> {
+        self.slices.iter().enumerate().filter_map(|(i, slice)| {
+            let discrepancy = slice.notes.iter().any(|note| {
+                matches!(
+                    note.as_str(),
+                    "partial:subdivision_count_mismatch" | "partial:subdivision_probe_mismatch"
+                )
+            });
+            let short =
+                slice.incomplete_results.unwrap_or(false) || slice.fetched < slice.total_count;
+            (discrepancy || (short && !self.is_paired_probe(i, slice))).then_some(slice)
+        })
+    }
+}
+
+impl CoverageSlice {
+    fn probes(&self, next: &Self) -> bool {
+        if self.fetched != 0 || self.window.since != next.window.since {
+            return false;
+        }
+        fn tag(slice: &CoverageSlice) -> Option<&str> {
+            slice.notes.first().map(String::as_str)
+        }
+        let fetch = match tag(self) {
+            Some("probe:prs") => "fetch:prs",
+            Some("probe:reviews") => "fetch:reviews",
+            _ => return false,
+        };
+        if tag(next) == Some(fetch) {
+            return self.window == next.window
+                && self.query == next.query
+                // A fetch can discover additional results or an incomplete
+                // page. Only discard the probe when the fetch preserves its
+                // counts and any uncertainty.
+                && next.total_count >= self.total_count
+                && (next.incomplete_results == Some(true)
+                    || (self.total_count == next.total_count && self.incomplete_results == next.incomplete_results));
+        }
+        tag(next) == tag(self)
+            && next.window.until <= self.window.until
+            && self
+                .notes
+                .iter()
+                .any(|note| matches!(note.as_str(), "subdivide:cap" | "subdivide:incomplete"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
