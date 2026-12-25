@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep GitHub Enterprise repository names in collected events. Skip empty
+  searches, separate cached results by endpoint and credential, and report
+  short or inconsistent search pages as partial coverage.
 - Fixed the credential-free acceptance lanes proving less than they claim. The
   published-binary smoke scripts (`scripts/release-install-smoke.sh` and
   `.ps1`) and the fresh-clone contributor-acceptance workflow all assert they

@@ -3,8 +3,9 @@
 //! Collects PR/review events, tracks coverage slices, and marks partial
 //! completeness when search caps or incomplete API responses are detected.
 
+use super::http::build_url_with_params;
 use crate::cache::{ApiCache, CacheKey, CacheLookup};
-use crate::coverage::{day_windows, month_windows, week_windows, window_len_days};
+mod search;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use reqwest::blocking::Client;
@@ -27,7 +28,6 @@ use std::thread::sleep;
 use std::time::Duration;
 use url::Url;
 
-#[derive(Debug)]
 pub struct GithubIngestor {
     pub user: String,
     pub since: NaiveDate,
@@ -242,6 +242,7 @@ impl GithubOwnerFilterStats {
 
 #[derive(Debug)]
 struct GithubFilteredEvents {
+    partial: bool,
     events: Vec<EventEnvelope>,
     owner_filter: GithubOwnerFilterStats,
 }
@@ -281,6 +282,16 @@ impl std::fmt::Display for GithubApiBudgetExhausted {
 }
 
 impl std::error::Error for GithubApiBudgetExhausted {}
+
+impl std::fmt::Debug for GithubIngestor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubIngestor")
+            .field("since", &self.since)
+            .field("until", &self.until)
+            .field("credential_present", &self.token.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 impl GithubIngestor {
     /// Create a new GitHub ingestor for the given user and date range.
@@ -491,14 +502,6 @@ impl GithubIngestor {
     }
 
     #[mutants::skip]
-    fn client(&self) -> Result<Client> {
-        Client::builder()
-            .user_agent(concat!("shiplog/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("build reqwest client")
-    }
-
-    #[mutants::skip]
     fn api_url(&self, path: &str) -> String {
         format!("{}{}", self.api_base.trim_end_matches('/'), path)
     }
@@ -519,7 +522,9 @@ impl GithubIngestor {
         bucket: GithubApiBucket,
     ) -> Result<T> {
         let request_url = build_url_with_params(url, params)?;
-        let request_url_for_err = request_url.as_str().to_string();
+        // Detail and review URLs originate in search results. Check the
+        // destination before reserving a request or attaching credentials.
+        validate_api_request(&self.api_base, &request_url)?;
         self.record_live_api_request(bucket)?;
 
         let mut req = client
@@ -529,21 +534,15 @@ impl GithubIngestor {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
-        let resp = req
-            .send()
-            .with_context(|| format!("GET {request_url_for_err}"))?;
-        self.throttle();
-
+        let resp = super::http::send(req, "GitHub")?;
         let status = resp.status();
         self.record_rate_limit_headers(bucket, resp.headers(), status.as_u16());
 
-        if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
-            return Err(anyhow!("GitHub API error {status}: {body}"));
-        }
-
-        resp.json::<T>()
-            .with_context(|| format!("parse json from {request_url_for_err}"))
+        let result = super::http::check_status(resp, "GitHub")
+            .and_then(|resp| super::http::decode_json(resp).context("parse GitHub response"));
+        // Configured pacing must not consume the response body deadline.
+        self.throttle();
+        result
     }
 
     fn record_live_api_request(&self, bucket: GithubApiBucket) -> Result<()> {
@@ -572,7 +571,10 @@ impl GithubIngestor {
 
     fn record_rate_limit_headers(&self, bucket: GithubApiBucket, headers: &HeaderMap, status: u16) {
         let observed_at = Utc::now().to_rfc3339();
+        // The activity ledger is shareable. Never copy arbitrary response
+        // metadata into its snapshot or secondary-limit fields.
         let resource = header_str(headers, "x-ratelimit-resource")
+            .filter(|name| matches!(name.as_str(), "core" | "search"))
             .unwrap_or_else(|| bucket.label().to_string());
         if let (Some(limit), Some(remaining)) = (
             header_u64(headers, "x-ratelimit-limit"),
@@ -625,7 +627,8 @@ impl GithubIngestor {
         phase: GithubApiCachePhase,
     ) -> Result<T> {
         if let Some(ref cache) = self.cache {
-            match cache.lookup::<T>(cache_key)? {
+            let key = CacheKey::for_api(&self.api_base, self.token.as_deref(), cache_key);
+            match cache.lookup::<T>(&key)? {
                 CacheLookup::Fresh(cached) => {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                     self.cache_phase_counters(phase).record_fresh_hit();
@@ -641,7 +644,7 @@ impl GithubIngestor {
                     self.cache_misses.fetch_add(1, Ordering::Relaxed);
                     self.cache_phase_counters(phase).record_miss();
                     let fetched = self.get_json(client, url, params, bucket)?;
-                    cache.set(cache_key, &fetched)?;
+                    cache.set(&key, &fetched)?;
                     return Ok(fetched);
                 }
             }
@@ -657,9 +660,10 @@ impl Ingestor for GithubIngestor {
         if self.since >= self.until {
             return Err(anyhow!("since must be < until"));
         }
+        validate_https_api_base(&self.api_base)?;
         self.reset_run_counters();
 
-        let client = self.client().context("create GitHub API client")?;
+        let client = super::http::provider_client().context("create GitHub API client")?;
         let run_id = RunId::now("shiplog");
         let mut slices: Vec<CoverageSlice> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
@@ -670,14 +674,26 @@ impl Ingestor for GithubIngestor {
 
         // PRs authored
         let pr_query_builder = |w: &TimeWindow| self.build_pr_query(w);
-        let (pr_items, pr_slices, pr_partial) =
-            self.collect_search_items(&client, pr_query_builder, self.since, self.until, "prs")?;
-        slices.extend(pr_slices);
-        if pr_partial {
+        let prs = self.collect_search_items(&client, pr_query_builder, "prs")?;
+        slices.extend(prs.slices);
+        if prs.partial {
             completeness = Completeness::Partial;
+            warnings
+                .push("GitHub authored search returned incomplete or inconsistent results.".into());
         }
 
-        let pr_events = self.items_to_pr_events(&client, pr_items)?;
+        let mut pr_events = self.items_to_pr_events(&client, prs.items)?;
+        // Search is an external hint, not a guarantee that a changing or
+        // partially cached result belongs to this half-open reporting window.
+        let before = pr_events.events.len();
+        pr_events.events.retain(|event| {
+            let date = event.occurred_at.date_naive();
+            self.since <= date && date < self.until
+        });
+        if pr_events.partial || pr_events.events.len() != before {
+            completeness = Completeness::Partial;
+            warnings.push("Some GitHub pull requests or their details were incomplete.".into());
+        }
         owner_filter_stats.merge(pr_events.owner_filter);
         events.extend(pr_events.events);
 
@@ -685,18 +701,22 @@ impl Ingestor for GithubIngestor {
         if self.include_reviews {
             warnings.push("Reviews are collected via search + per-PR review fetch; treat as best-effort coverage.".to_string());
             let review_query_builder = |w: &TimeWindow| self.build_reviewed_query(w);
-            let (review_items, review_slices, review_partial) = self.collect_search_items(
-                &client,
-                review_query_builder,
-                self.since,
-                self.until,
-                "reviews",
-            )?;
-            slices.extend(review_slices);
-            if review_partial {
+            let reviews = self.collect_search_items(&client, review_query_builder, "reviews")?;
+            slices.extend(reviews.slices);
+            if reviews.partial {
                 completeness = Completeness::Partial;
+                warnings.push(
+                    "GitHub review search returned incomplete or inconsistent results.".into(),
+                );
             }
-            let review_events = self.items_to_review_events(&client, review_items)?;
+            let review_events = self.items_to_review_events(&client, reviews.items)?;
+            if review_events.partial {
+                completeness = Completeness::Partial;
+                warnings.push(
+                    "GitHub review pages were incomplete or contained unattributable entries."
+                        .into(),
+                );
+            }
             owner_filter_stats.merge(review_events.owner_filter);
             events.extend(review_events.events);
         }
@@ -800,178 +820,6 @@ impl GithubIngestor {
         format!("is:pr reviewed-by:{} updated:{}..{}", self.user, start, end)
     }
 
-    /// Collect search items for a date range, adaptively slicing to avoid the 1000-result cap.
-    ///
-    /// Returns:
-    /// - items
-    /// - coverage slices
-    /// - whether coverage is partial
-    #[mutants::skip]
-    fn collect_search_items<F>(
-        &self,
-        client: &Client,
-        make_query: F,
-        since: NaiveDate,
-        until: NaiveDate,
-        label: &str,
-    ) -> Result<(Vec<SearchIssueItem>, Vec<CoverageSlice>, bool)>
-    where
-        F: Fn(&TimeWindow) -> String,
-    {
-        let mut slices: Vec<CoverageSlice> = Vec::new();
-        let mut items: Vec<SearchIssueItem> = Vec::new();
-        let mut partial = false;
-
-        for w in month_windows(since, until) {
-            let (mut i, mut s, p) =
-                self.collect_window(client, &make_query, &w, Granularity::Month, label)?;
-            items.append(&mut i);
-            slices.append(&mut s);
-            partial |= p;
-        }
-
-        Ok((items, slices, partial))
-    }
-
-    #[mutants::skip]
-    fn collect_window<F>(
-        &self,
-        client: &Client,
-        make_query: &F,
-        window: &TimeWindow,
-        gran: Granularity,
-        label: &str,
-    ) -> Result<(Vec<SearchIssueItem>, Vec<CoverageSlice>, bool)>
-    where
-        F: Fn(&TimeWindow) -> String,
-    {
-        if window.since >= window.until {
-            return Ok((vec![], vec![], false));
-        }
-
-        let query = make_query(window);
-        let (meta_total, meta_incomplete) = self.search_meta(client, &query)?;
-        let mut slices = vec![CoverageSlice {
-            window: window.clone(),
-            query: query.clone(),
-            total_count: meta_total,
-            fetched: 0,
-            incomplete_results: Some(meta_incomplete),
-            notes: vec![format!("probe:{label}")],
-        }];
-
-        // Decide if we need to subdivide
-        let need_subdivide = meta_total > 1000 || meta_incomplete;
-        let can_subdivide = gran != Granularity::Day && window_len_days(window) > 1;
-
-        if need_subdivide && can_subdivide {
-            slices[0].notes.push(format!(
-                "subdivide:{}",
-                if meta_total > 1000 {
-                    "cap"
-                } else {
-                    "incomplete"
-                }
-            ));
-
-            let mut out_items = Vec::new();
-            let mut out_slices = slices;
-            let mut partial = false;
-
-            let subs = match gran {
-                Granularity::Month => week_windows(window.since, window.until),
-                Granularity::Week => day_windows(window.since, window.until),
-                Granularity::Day => vec![],
-            };
-
-            for sub in subs {
-                let (mut i, mut s, p) =
-                    self.collect_window(client, make_query, &sub, gran.next(), label)?;
-                out_items.append(&mut i);
-                out_slices.append(&mut s);
-                partial |= p;
-            }
-            return Ok((out_items, out_slices, partial));
-        }
-
-        // Day-level overflow: can't subdivide further. We'll still fetch up to the API cap.
-        let mut partial = false;
-        if meta_total > 1000 || meta_incomplete {
-            partial = true;
-            slices[0]
-                .notes
-                .push("partial:unresolvable_at_this_granularity".to_string());
-        }
-
-        let fetched_items = self.fetch_all_search_items(client, &query)?;
-        let fetched = fetched_items.len() as u64;
-
-        // Record a fetch slice (separate from the probe for clarity)
-        slices.push(CoverageSlice {
-            window: window.clone(),
-            query: query.clone(),
-            total_count: meta_total,
-            fetched,
-            incomplete_results: Some(meta_incomplete),
-            notes: vec![format!("fetch:{label}")],
-        });
-
-        Ok((fetched_items, slices, partial))
-    }
-
-    #[mutants::skip]
-    fn search_meta(&self, client: &Client, q: &str) -> Result<(u64, bool)> {
-        let url = self.api_url("/search/issues");
-        let page = 1;
-        let per_page = 1;
-        let cache_key = CacheKey::search(q, page, per_page);
-        let resp: SearchResponse<SearchIssueItem> = self.get_json_cached(
-            client,
-            &url,
-            &[
-                ("q", q.to_string()),
-                ("per_page", per_page.to_string()),
-                ("page", page.to_string()),
-            ],
-            &cache_key,
-            GithubApiBucket::Search,
-            GithubApiCachePhase::SearchProbe,
-        )?;
-        Ok((resp.total_count, resp.incomplete_results))
-    }
-
-    #[mutants::skip]
-    fn fetch_all_search_items(&self, client: &Client, q: &str) -> Result<Vec<SearchIssueItem>> {
-        let url = self.api_url("/search/issues");
-        let mut out: Vec<SearchIssueItem> = Vec::new();
-        let per_page = 100;
-        let max_pages = 10; // 1000 cap
-        for page in 1..=max_pages {
-            let cache_key = CacheKey::search(q, page, per_page as u32);
-            let resp: SearchResponse<SearchIssueItem> = self.get_json_cached(
-                client,
-                &url,
-                &[
-                    ("q", q.to_string()),
-                    ("per_page", per_page.to_string()),
-                    ("page", page.to_string()),
-                ],
-                &cache_key,
-                GithubApiBucket::Search,
-                GithubApiCachePhase::SearchPage,
-            )?;
-            let items_len = resp.items.len();
-            out.extend(resp.items);
-            if out.len() as u64 >= resp.total_count.min(1000) {
-                break;
-            }
-            if items_len < per_page {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
     #[mutants::skip]
     fn items_to_pr_events(
         &self,
@@ -980,119 +828,144 @@ impl GithubIngestor {
     ) -> Result<GithubFilteredEvents> {
         let mut out = Vec::new();
         let mut owner_filter = self.owner_filter();
+        let mut partial = false;
+        let html_base = self.html_base_url();
         for item in items {
-            if let Some(pr_ref) = &item.pull_request {
-                let html_base = self.html_base_url();
-                let (repo_full_name, repo_html_url) =
-                    repo_from_repo_url(&item.repository_url, &html_base);
-                if !owner_filter.keep_repo(&repo_full_name) {
-                    continue;
-                }
-
-                let (title, created_at, merged_at, additions, deletions, changed_files, visibility) =
-                    if self.fetch_details {
-                        match self.fetch_pr_details(client, &pr_ref.url) {
-                            Ok(d) => {
-                                let vis = if d.base.repo.private_field {
-                                    RepoVisibility::Private
-                                } else {
-                                    RepoVisibility::Public
-                                };
-                                (
-                                    d.title,
-                                    d.created_at,
-                                    d.merged_at,
-                                    Some(d.additions),
-                                    Some(d.deletions),
-                                    Some(d.changed_files),
-                                    vis,
-                                )
-                            }
-                            Err(err) if is_github_budget_exhausted(&err) => return Err(err),
-                            Err(_) => {
-                                // If details fail, fall back to search fields.
-                                (
-                                    item.title.clone(),
-                                    item.created_at.unwrap_or_else(Utc::now),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    RepoVisibility::Unknown,
-                                )
-                            }
-                        }
-                    } else {
-                        (
-                            item.title.clone(),
-                            item.created_at.unwrap_or_else(Utc::now),
-                            None,
-                            None,
-                            None,
-                            None,
-                            RepoVisibility::Unknown,
-                        )
-                    };
-
-                let occurred_at = match self.mode.as_str() {
-                    "created" => created_at,
-                    _ => merged_at.unwrap_or(created_at),
-                };
-
-                let state = if merged_at.is_some() {
-                    PullRequestState::Merged
-                } else {
-                    PullRequestState::Unknown
-                };
-
-                let id = EventId::from_parts([
-                    "github",
-                    "pr",
-                    &repo_full_name,
-                    &item.number.to_string(),
-                ]);
-
-                let ev = EventEnvelope {
-                    id,
-                    kind: EventKind::PullRequest,
-                    occurred_at,
-                    actor: Actor {
-                        login: self.user.clone(),
-                        id: None,
-                    },
-                    repo: RepoRef {
-                        full_name: repo_full_name,
-                        html_url: Some(repo_html_url),
-                        visibility,
-                    },
-                    payload: EventPayload::PullRequest(PullRequestEvent {
-                        number: item.number,
-                        title,
-                        state,
-                        created_at,
-                        merged_at,
-                        additions,
-                        deletions,
-                        changed_files,
-                        touched_paths_hint: vec![],
-                        window: None,
-                    }),
-                    tags: vec![],
-                    links: vec![Link {
-                        label: "pr".into(),
-                        url: item.html_url.clone(),
-                    }],
-                    source: SourceRef {
-                        system: SourceSystem::Github,
-                        url: Some(pr_ref.url.clone()),
-                        opaque_id: Some(item.id.to_string()),
-                    },
-                };
-
-                out.push(ev);
+            let Some(pr_ref) = item.pull_request else {
+                partial = true;
+                continue;
+            };
+            let Some((repo_full_name, repo_html_url)) =
+                repo_from_repo_url(&item.repository_url, &html_base)
+            else {
+                partial = true;
+                continue;
+            };
+            if !owner_filter.keep_repo(&repo_full_name) {
+                continue;
             }
+
+            let details = if self.fetch_details {
+                match self.fetch_pr_details(client, &pr_ref.url) {
+                    Ok(details)
+                        if details
+                            .base
+                            .repo
+                            .full_name
+                            .eq_ignore_ascii_case(&repo_full_name) =>
+                    {
+                        Some(details)
+                    }
+                    Ok(_) => {
+                        // A move or inconsistent response must not transfer the
+                        // other repository's visibility to this search result.
+                        partial = true;
+                        None
+                    }
+                    Err(err) if stops_collection(&err) => return Err(err),
+                    Err(_) => {
+                        partial = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let (title, created_at, merged_at, additions, deletions, changed_files, visibility) =
+                if let Some(d) = details {
+                    let visibility = if d.base.repo.private_field {
+                        RepoVisibility::Private
+                    } else {
+                        RepoVisibility::Public
+                    };
+                    (
+                        d.title,
+                        d.created_at,
+                        d.merged_at.or(pr_ref.merged_at),
+                        Some(d.additions),
+                        Some(d.deletions),
+                        Some(d.changed_files),
+                        visibility,
+                    )
+                } else {
+                    // Preserve the timestamp supplied by search. The current
+                    // clock is never evidence of when a PR was created.
+                    let Some(created_at) = item.created_at else {
+                        partial = true;
+                        continue;
+                    };
+                    (
+                        item.title,
+                        created_at,
+                        pr_ref.merged_at,
+                        None,
+                        None,
+                        None,
+                        RepoVisibility::Unknown,
+                    )
+                };
+
+            let occurred_at = match self.mode.as_str() {
+                "created" => created_at,
+                _ => {
+                    // Older Enterprise versions may omit merged_at. Only
+                    // retain in-window creation evidence, explicitly partial.
+                    partial |= merged_at.is_none();
+                    merged_at.unwrap_or(created_at)
+                }
+            };
+
+            let state = if merged_at.is_some() {
+                PullRequestState::Merged
+            } else {
+                PullRequestState::Unknown
+            };
+
+            let id =
+                EventId::from_parts(["github", "pr", &repo_full_name, &item.number.to_string()]);
+
+            let ev = EventEnvelope {
+                id,
+                kind: EventKind::PullRequest,
+                occurred_at,
+                actor: Actor {
+                    login: self.user.clone(),
+                    id: None,
+                },
+                repo: RepoRef {
+                    full_name: repo_full_name,
+                    html_url: Some(repo_html_url),
+                    visibility,
+                },
+                payload: EventPayload::PullRequest(PullRequestEvent {
+                    number: item.number,
+                    title,
+                    state,
+                    created_at,
+                    merged_at,
+                    additions,
+                    deletions,
+                    changed_files,
+                    touched_paths_hint: vec![],
+                    window: None,
+                }),
+                tags: vec![],
+                links: vec![Link {
+                    label: "pr".into(),
+                    url: item.html_url,
+                }],
+                source: SourceRef {
+                    system: SourceSystem::Github,
+                    url: Some(pr_ref.url),
+                    opaque_id: Some(item.id.to_string()),
+                },
+            };
+
+            out.push(ev);
         }
         Ok(GithubFilteredEvents {
+            partial,
             events: out,
             owner_filter: owner_filter.into_stats(),
         })
@@ -1106,26 +979,44 @@ impl GithubIngestor {
     ) -> Result<GithubFilteredEvents> {
         let mut out = Vec::new();
         let mut owner_filter = self.owner_filter();
+        let mut partial = false;
+        let html_base = self.html_base_url();
         for item in items {
             let Some(pr_ref) = &item.pull_request else {
+                partial = true;
                 continue;
             };
-            let html_base = self.html_base_url();
-            let (repo_full_name, repo_html_url) =
-                repo_from_repo_url(&item.repository_url, &html_base);
+            let Some((repo_full_name, repo_html_url)) =
+                repo_from_repo_url(&item.repository_url, &html_base)
+            else {
+                partial = true;
+                continue;
+            };
             if !owner_filter.keep_repo(&repo_full_name) {
                 continue;
             }
 
             // Fetch reviews for this PR and filter by author + date window.
-            let reviews = self.fetch_pr_reviews(client, &pr_ref.url)?;
+            let (reviews, incomplete) = self.fetch_pr_reviews(client, &pr_ref.url)?;
+            partial |= incomplete;
             for r in reviews {
-                if r.user.login != self.user {
+                let Some(author) = r.user else {
+                    partial = true;
+                    continue;
+                };
+                if author.login.trim().is_empty() {
+                    partial = true;
+                    continue;
+                }
+                if !author.login.eq_ignore_ascii_case(&self.user) {
                     continue;
                 }
                 let submitted = match r.submitted_at {
                     Some(s) => s,
-                    None => continue,
+                    None => {
+                        partial |= !r.state.eq_ignore_ascii_case("pending");
+                        continue;
+                    }
                 };
                 let submitted_date = submitted.date_naive();
                 if submitted_date < self.since || submitted_date >= self.until {
@@ -1176,6 +1067,7 @@ impl GithubIngestor {
             }
         }
         Ok(GithubFilteredEvents {
+            partial,
             events: out,
             owner_filter: owner_filter.into_stats(),
         })
@@ -1183,41 +1075,14 @@ impl GithubIngestor {
 
     #[mutants::skip]
     fn fetch_pr_details(&self, client: &Client, pr_api_url: &str) -> Result<PullRequestDetails> {
-        // Check cache first
-        let cache_key = CacheKey::pr_details(pr_api_url);
-        if let Some(ref cache) = self.cache {
-            match cache.lookup::<PullRequestDetails>(&cache_key)? {
-                CacheLookup::Fresh(cached) => {
-                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    self.cache_phase_counters(GithubApiCachePhase::PullDetail)
-                        .record_fresh_hit();
-                    return Ok(cached);
-                }
-                CacheLookup::Stale(cached) => {
-                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    self.cache_stale_hits.fetch_add(1, Ordering::Relaxed);
-                    self.cache_phase_counters(GithubApiCachePhase::PullDetail)
-                        .record_stale_hit();
-                    return Ok(cached);
-                }
-                CacheLookup::Miss => {
-                    self.cache_misses.fetch_add(1, Ordering::Relaxed);
-                    self.cache_phase_counters(GithubApiCachePhase::PullDetail)
-                        .record_miss();
-                }
-            }
-        }
-
-        // Fetch from API
-        let details: PullRequestDetails =
-            self.get_json(client, pr_api_url, &[], GithubApiBucket::Core)?;
-
-        // Store in cache
-        if let Some(ref cache) = self.cache {
-            cache.set(&cache_key, &details)?;
-        }
-
-        Ok(details)
+        self.get_json_cached(
+            client,
+            pr_api_url,
+            &[],
+            &CacheKey::pr_details(pr_api_url),
+            GithubApiBucket::Core,
+            GithubApiCachePhase::PullDetail,
+        )
     }
 
     #[mutants::skip]
@@ -1225,68 +1090,61 @@ impl GithubIngestor {
         &self,
         client: &Client,
         pr_api_url: &str,
-    ) -> Result<Vec<PullRequestReview>> {
+    ) -> Result<(Vec<PullRequestReview>, bool)> {
+        const MAX_PAGES: u32 = 10;
+        let mut seen = BTreeSet::new();
+        let mut partial = false;
         let url = format!("{pr_api_url}/reviews");
+        // A foreign URL is a configuration error, not a gap in one pull request.
+        validate_api_request(&self.api_base, &build_url_with_params(&url, &[])?)?;
         let mut out = Vec::new();
         let per_page = 100;
-        for page in 1..=10 {
-            let cache_key = CacheKey::pr_reviews(pr_api_url, page);
-
-            // Try to get from cache first
-            let page_reviews: Vec<PullRequestReview> = if let Some(ref cache) = self.cache {
-                match cache.lookup::<Vec<PullRequestReview>>(&cache_key)? {
-                    CacheLookup::Fresh(cached) => {
-                        self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        self.cache_phase_counters(GithubApiCachePhase::ReviewPage)
-                            .record_fresh_hit();
-                        cached
-                    }
-                    CacheLookup::Stale(cached) => {
-                        self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        self.cache_stale_hits.fetch_add(1, Ordering::Relaxed);
-                        self.cache_phase_counters(GithubApiCachePhase::ReviewPage)
-                            .record_stale_hit();
-                        cached
-                    }
-                    CacheLookup::Miss => {
-                        self.cache_misses.fetch_add(1, Ordering::Relaxed);
-                        self.cache_phase_counters(GithubApiCachePhase::ReviewPage)
-                            .record_miss();
-                        // Not in cache, fetch from API
-                        let reviews: Vec<PullRequestReview> = self.get_json(
-                            client,
-                            &url,
-                            &[
-                                ("per_page", per_page.to_string()),
-                                ("page", page.to_string()),
-                            ],
-                            GithubApiBucket::Core,
-                        )?;
-                        // Store in cache
-                        cache.set(&cache_key, &reviews)?;
-                        reviews
-                    }
+        for page in 1..=MAX_PAGES {
+            let page_reviews: Vec<PullRequestReview> = match self.get_json_cached(
+                client,
+                &url,
+                &[
+                    ("per_page", per_page.to_string()),
+                    ("page", page.to_string()),
+                ],
+                &CacheKey::pr_reviews(pr_api_url, page),
+                GithubApiBucket::Core,
+                GithubApiCachePhase::ReviewPage,
+            ) {
+                Ok(reviews) => reviews,
+                Err(err)
+                    if stops_collection(&err) || err.is::<super::http::ProviderUnreachable>() =>
+                {
+                    return Err(err);
                 }
-            } else {
-                // No cache configured, fetch directly
-                self.get_json(
-                    client,
-                    &url,
-                    &[
-                        ("per_page", per_page.to_string()),
-                        ("page", page.to_string()),
-                    ],
-                    GithubApiBucket::Core,
-                )?
+                Err(_) => {
+                    // Keep the pages already read. One unavailable pull
+                    // request must not discard the rest of the collection.
+                    partial = true;
+                    break;
+                }
             };
 
             let n = page_reviews.len();
-            out.extend(page_reviews);
+            let before = out.len();
+            partial |= n > per_page;
+            for review in page_reviews.into_iter().take(per_page) {
+                if review.id != 0 && seen.insert(review.id) {
+                    out.push(review);
+                } else {
+                    partial = true;
+                }
+            }
             if n < per_page {
                 break;
             }
+            if page == MAX_PAGES || out.len() == before {
+                // A full final page gives no evidence of exhaustion.
+                partial = true;
+                break;
+            }
         }
-        Ok(out)
+        Ok((out, partial))
     }
 }
 
@@ -1312,17 +1170,6 @@ fn github_inclusive_range(w: &TimeWindow) -> (String, String) {
     let end_date = w.until.pred_opt().unwrap_or(w.until);
     let end = end_date.format("%Y-%m-%d").to_string();
     (start, end)
-}
-
-fn build_url_with_params(base: &str, params: &[(&str, String)]) -> Result<Url> {
-    let mut url = Url::parse(base).with_context(|| format!("parse url {base}"))?;
-    if !params.is_empty() {
-        let mut query = url.query_pairs_mut();
-        for (k, v) in params {
-            query.append_pair(k, v);
-        }
-    }
-    Ok(url)
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -1409,26 +1256,31 @@ fn github_freshness_status(
     (FreshnessStatus::Fresh, None)
 }
 
-fn repo_from_repo_url(repo_api_url: &str, html_base: &str) -> (String, String) {
-    #[expect(clippy::collapsible_if, reason = "policy:clippy-0002")]
-    if let Ok(u) = Url::parse(repo_api_url) {
-        if let Some(segs) = u.path_segments() {
-            let v: Vec<&str> = segs.collect();
-            if v.len() >= 3 && v[0] == "repos" {
-                let owner = v[1];
-                let repo = v[2];
-                let full = format!("{}/{}", owner, repo);
-                let html = format!("{}/{}/{}", html_base.trim_end_matches('/'), owner, repo);
-                return (full, html);
-            }
-        }
+fn repo_from_repo_url(repo_api_url: &str, html_base: &str) -> Option<(String, String)> {
+    // Search validated the API prefix and resource. Read the last two
+    // segments so a reverse proxy path containing "repos" cannot set the owner.
+    let url = Url::parse(repo_api_url).ok()?;
+    let (parent, repo) = url.path().rsplit_once('/')?;
+    let (prefix, owner) = parent.rsplit_once('/')?;
+    if !prefix.ends_with("/repos") || repo.is_empty() || owner.is_empty() {
+        return None;
     }
-    ("unknown/unknown".to_string(), html_base.to_string())
+    let full = format!("{owner}/{repo}");
+    let html = format!("{}/{full}", html_base.trim_end_matches('/'));
+    Some((full, html))
 }
 
 fn is_github_budget_exhausted(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.is::<GithubApiBudgetExhausted>())
+}
+
+/// Whether an error on one pull request must end the whole collection.
+fn stops_collection(err: &anyhow::Error) -> bool {
+    is_github_budget_exhausted(err)
+        || err
+            .downcast_ref::<super::http::ProviderRefusal>()
+            .is_some_and(|refusal| refusal.stops_collection)
 }
 
 /// GitHub search response envelope.
@@ -1455,6 +1307,7 @@ struct SearchIssueItem {
 #[derive(Debug, Deserialize, Serialize)]
 struct SearchPullRequestRef {
     url: String,
+    merged_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -1486,7 +1339,7 @@ struct PullRequestReview {
     id: u64,
     state: String,
     submitted_at: Option<DateTime<Utc>>,
-    user: ReviewUser,
+    user: Option<ReviewUser>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -1494,19 +1347,26 @@ struct ReviewUser {
     login: String,
 }
 
-/// Validate that an `api_base` URL uses the `https` scheme.
-///
-/// Mirrors `cluster_llm::client::validate_https_endpoint` so that the
-/// GitHub adapter enforces the same HTTPS-only policy as the LLM
-/// clustering backend. Returning the parser error here lets the CLI
-/// surface a clear "GitHub API base must use https" error before any
-/// bearer token or PR payload is transmitted.
-///
-/// This is intentionally stricter than `html_base_url`, which only
-/// derives a human-facing URL for receipt rendering and may legitimately
-/// preserve an `http://` scheme for an internal GHES instance behind a
-/// reverse proxy. The bearer-authenticated request path is never
-/// allowed to use cleartext.
+fn validate_api_request(api_base: &str, request: &Url) -> Result<()> {
+    let base = Url::parse(api_base).context("parse GitHub API base URL")?;
+    let prefix = base.path().trim_end_matches('/');
+    let in_scope = request
+        .path()
+        .strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'));
+    anyhow::ensure!(
+        request.origin() == base.origin()
+            && in_scope
+            && request.username().is_empty()
+            && request.password().is_none()
+            && request.fragment().is_none(),
+        "GitHub API request is outside the configured API base"
+    );
+    Ok(())
+}
+
+/// The authenticated API path requires HTTPS, with a loopback-only
+/// exception for local HTTP test servers.
 pub fn validate_https_api_base(api_base: &str) -> Result<()> {
     parse_api_base(api_base).map(|_| ())
 }
@@ -1515,31 +1375,7 @@ pub fn validate_https_api_base(api_base: &str) -> Result<()> {
 /// The URL standard otherwise recovers a missing authority from a path
 /// (e.g. `https:///api/v3` becomes a request to host `api`).
 pub fn parse_api_base(api_base: &str) -> Result<Url> {
-    let authority = api_base
-        .split_once("://")
-        .filter(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
-        })
-        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-        .context("GitHub API base must include an HTTP(S) authority")?;
-    anyhow::ensure!(
-        !authority.is_empty()
-            && !authority.ends_with(':')
-            && !authority.contains('@')
-            && !api_base.contains('\\')
-            && !api_base
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace()),
-        "invalid GitHub API base authority"
-    );
-    let parsed = Url::parse(api_base).context("parse GitHub API base URL")?;
-    anyhow::ensure!(
-        parsed.username().is_empty()
-            && parsed.password().is_none()
-            && parsed.query().is_none()
-            && parsed.fragment().is_none(),
-        "GitHub API base must not contain credentials, a query or a fragment"
-    );
+    let parsed = super::http::parse_web_base(api_base, "GitHub API base")?;
     let host_str = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("GitHub API base must include a host"))?;
@@ -1598,6 +1434,7 @@ mod tests {
             repository_url: format!("https://api.github.com/repos/{repo}"),
             pull_request: if with_pr {
                 Some(SearchPullRequestRef {
+                    merged_at: None,
                     url: format!("https://api.github.com/repos/{repo}/pulls/{number}"),
                 })
             } else {
@@ -1728,29 +1565,21 @@ mod tests {
     }
 
     #[test]
-    fn repo_from_repo_url_invalid_url_returns_fallback() {
-        let (full, html) = repo_from_repo_url("not-a-url-at-all", "https://github.com");
-        assert_eq!(full, "unknown/unknown");
-        assert_eq!(html, "https://github.com");
-
-        // URL with wrong path structure
-        let (full2, _) =
-            repo_from_repo_url("https://api.github.com/users/octocat", "https://github.com");
-        assert_eq!(full2, "unknown/unknown");
+    fn repo_from_repo_url_rejects_invalid_or_unrelated_urls() {
+        for value in ["not-a-url-at-all", "https://api.github.com/users/octocat"] {
+            assert!(repo_from_repo_url(value, "https://github.com").is_none());
+        }
     }
 
     #[test]
-    fn repo_from_repo_url_extracts_or_falls_back() {
-        let (full, html) = repo_from_repo_url(
-            "https://api.github.com/repos/owner/repo",
-            "https://github.com",
+    fn repo_from_repo_url_extracts_a_public_repo() {
+        assert_eq!(
+            repo_from_repo_url(
+                "https://api.github.com/repos/owner/repo",
+                "https://github.com"
+            ),
+            Some(("owner/repo".into(), "https://github.com/owner/repo".into()))
         );
-        assert_eq!(full, "owner/repo");
-        assert_eq!(html, "https://github.com/owner/repo");
-
-        let (full_fallback, html_fallback) = repo_from_repo_url("not-a-url", "https://github.com");
-        assert_eq!(full_fallback, "unknown/unknown");
-        assert_eq!(html_fallback, "https://github.com");
     }
 
     // ── new unit tests ──────────────────────────────────────────────────
@@ -1950,7 +1779,11 @@ mod tests {
         // Simulate "the first intake run already populated this entry"
         // by writing to the cache directly using the same canonical
         // CacheKey the fetch path constructs.
-        let key = CacheKey::pr_details(url);
+        let key = CacheKey::for_api(
+            &ing.api_base,
+            ing.token.as_deref(),
+            &CacheKey::pr_details(url),
+        );
         let seeded = make_pr_details()?;
         let cache = ing
             .cache
@@ -1998,7 +1831,11 @@ mod tests {
     fn expired_cache_entry_records_stale_hit_without_network() -> anyhow::Result<()> {
         let ing = make_ingestor("octocat").with_in_memory_cache()?;
         let url = "https://api.github.com/repos/acme/widgets/pulls/3";
-        let key = CacheKey::pr_details(url);
+        let key = CacheKey::for_api(
+            &ing.api_base,
+            ing.token.as_deref(),
+            &CacheKey::pr_details(url),
+        );
         let seeded = make_pr_details()?;
         let cache = ing
             .cache
@@ -2347,6 +2184,76 @@ mod tests {
     }
 
     #[test]
+    fn cached_responses_do_not_cross_api_hosts_or_authentication_contexts() -> anyhow::Result<()> {
+        let _fixture_guard = recorded_fixture_test_lock();
+        let server = RecordedGithubServer::start(3)?;
+        let mut ing = make_ingestor("octocat").with_in_memory_cache()?;
+        let base = server.base_url();
+        ing.api_base = base.clone();
+        ing.token = Some("first-test-credential".into());
+        assert_eq!(ing.ingest()?.events.len(), 1);
+        assert_eq!(server.finish()?.len(), 3);
+
+        // A zero budget proves both halves of the contract. A warm lookup
+        // for the same context succeeds. A miss must fail before any I/O.
+        ing = ing.with_api_budget(GithubApiBudget {
+            max_search_requests: Some(0),
+            max_core_requests: Some(0),
+        });
+        ing.api_base = format!("{base}/");
+        assert_eq!(ing.ingest()?.events.len(), 1);
+        assert_eq!(ing.api_request_counts(), GithubApiRequestCounts::default());
+        let key = ing.token.clone();
+        for (host, credential) in [
+            ("http://127.0.0.1:1".to_string(), key.clone()),
+            (format!("{base}/api/v3"), key.clone()),
+            (base.clone(), Some("second-test-credential".into())),
+            (base.clone(), None),
+        ] {
+            ing.api_base = host;
+            ing.token = credential;
+            assert!(ing.ingest().is_err_and(|e| is_github_budget_exhausted(&e)));
+            assert_eq!(ing.api_cache_counts().search_probe.misses, 1);
+            assert_eq!(ing.api_request_counts(), GithubApiRequestCounts::default());
+        }
+        ing.api_base = base;
+        ing.token = key;
+        assert_eq!(ing.ingest()?.events.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn credential_changes_do_not_replay_legacy_details_or_review_pages() -> anyhow::Result<()> {
+        let mut ing = make_ingestor("octocat")
+            .with_in_memory_cache()?
+            .with_api_budget(GithubApiBudget {
+                max_search_requests: Some(0),
+                max_core_requests: Some(0),
+            });
+        let url = "https://api.github.com/repos/acme/widgets/pulls/1";
+        let cache = ing.cache.as_ref().context("in-memory cache")?;
+        cache.set(&CacheKey::pr_details(url), &make_pr_details()?)?;
+        cache.set(
+            &CacheKey::pr_reviews(url, 1),
+            &Vec::<PullRequestReview>::new(),
+        )?;
+        let client = no_op_client()?;
+        for token in [Some("test-key".to_owned()), None] {
+            ing.token = token;
+            assert!(
+                ing.fetch_pr_details(&client, url)
+                    .is_err_and(|e| is_github_budget_exhausted(&e))
+            );
+            assert!(
+                ing.fetch_pr_reviews(&client, url)
+                    .is_err_and(|e| is_github_budget_exhausted(&e))
+            );
+        }
+        assert_eq!(ing.api_request_counts(), GithubApiRequestCounts::default());
+        Ok(())
+    }
+
+    #[test]
     fn recorded_http_fixtures_prove_full_fresh_then_cached_ingest() -> anyhow::Result<()> {
         let _fixture_guard = recorded_fixture_test_lock();
         let server = RecordedGithubServer::start(3)?;
@@ -2658,6 +2565,95 @@ mod tests {
     // -- validate_https_api_base --
 
     #[test]
+    fn review_page_refusals_preserve_earlier_pages_unless_collection_must_stop() -> Result<()> {
+        use crate::ingest::http::tests::{Server, response};
+        for (status, headers, stops) in [
+            ("301 Moved Permanently", "Location: /moved\r\n", false),
+            ("403 Forbidden", "", false),
+            ("404 Not Found", "", false),
+            ("403 Forbidden", "X-RateLimit-Remaining: 0\r\n", true),
+            ("429 Too Many Requests", "", true),
+            ("401 Unauthorized", "", true),
+        ] {
+            let server = Server::new([response(status, headers, serde_json::json!({}))])?;
+            let mut ing = make_ingestor("user")
+                .with_in_memory_cache()?
+                .with_api_budget(GithubApiBudget {
+                    max_search_requests: Some(0),
+                    max_core_requests: Some(1),
+                });
+            ing.api_base = server.base.clone();
+            let url = ing.api_url("/repos/team/engine/pulls/1");
+            let key = CacheKey::for_api(
+                &ing.api_base,
+                ing.token.as_deref(),
+                &CacheKey::pr_reviews(&url, 1),
+            );
+            let page: Vec<_> = (1..=100)
+                .map(|id| {
+                    serde_json::json!({
+                        "id":id, "state":"COMMENTED", "submitted_at":"2025-01-10T10:00:00Z",
+                        "user":{"login":"user"}
+                    })
+                })
+                .collect();
+            ing.cache
+                .as_ref()
+                .context("missing review page cache")?
+                .set(&key, &page)?;
+            let result = ing.fetch_pr_reviews(&crate::ingest::http::provider_client()?, &url);
+            if stops {
+                anyhow::ensure!(
+                    result.is_err_and(|error| stops_collection(&error)),
+                    "{status}"
+                );
+            } else {
+                let (rows, partial) =
+                    result.with_context(|| format!("page 2 returned {status}"))?;
+                anyhow::ensure!(partial && rows.len() == 100, "{status}");
+            }
+            let requests = server.requests()?;
+            anyhow::ensure!(matches!(requests.as_slice(), [r] if r.contains("page=2")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_github_urls_stay_on_the_configured_api_origin_and_path() -> Result<()> {
+        let mut ing = make_ingestor("octocat").with_api_budget(GithubApiBudget {
+            max_search_requests: Some(0),
+            max_core_requests: Some(0),
+        });
+        ing.api_base = "https://ghes.example:8443/api/v3/".to_owned();
+        let client = no_op_client()?;
+        for base in [
+            "https://elsewhere.example:8443/api/v3",
+            "https://ghes.example/api/v3",
+            "http://ghes.example:8443/api/v3",
+            "https://me@ghes.example:8443/api/v3",
+            "https://ghes.example:8443/api/v30",
+            "https://ghes.example:8443/api/v3/../outside",
+        ] {
+            let url = format!("{base}/repos/org/team/pulls/10");
+            assert!(
+                ing.fetch_pr_details(&client, &url)
+                    .is_err_and(|e| e.to_string().contains("outside the configured API base"))
+            );
+            assert!(
+                ing.fetch_pr_reviews(&client, &url)
+                    .is_err_and(|e| e.to_string().contains("outside the configured API base"))
+            );
+        }
+        let url = ing.api_url("/repos/org/team/pulls/10");
+        assert!(
+            ing.fetch_pr_details(&client, &url)
+                .is_err_and(|e| is_github_budget_exhausted(&e))
+        );
+        assert_eq!(ing.api_request_counts(), GithubApiRequestCounts::default());
+        Ok(())
+    }
+
+    #[test]
     fn validate_https_api_base_accepts_default() {
         assert!(validate_https_api_base("https://api.github.com").is_ok());
     }
@@ -2778,71 +2774,65 @@ mod tests {
 
     #[test]
     fn repo_from_repo_url_ghes_url() {
-        // GHES API URLs have /api/v3/repos/owner/repo — the function looks for
-        // the /repos/ segment, so the path must contain "repos" at position [0].
-        // Standard GHES URLs: the path_segments include ["api","v3","repos","owner","repo"].
-        // The function only matches when v[0] == "repos", so GHES-style deep paths
-        // don't match and fall back to unknown.
-        let (full, html) = repo_from_repo_url(
-            "https://ghes.corp/api/v3/repos/myorg/myrepo",
-            "https://ghes.corp",
+        assert_eq!(
+            repo_from_repo_url(
+                "https://ghes.corp/api/v3/repos/myorg/myrepo",
+                "https://ghes.corp",
+            ),
+            Some((
+                "myorg/myrepo".into(),
+                "https://ghes.corp/myorg/myrepo".into()
+            ))
         );
-        // The function requires path segment [0] == "repos", but GHES has api/v3/repos,
-        // so segment[0] == "api". This correctly falls back.
-        assert_eq!(full, "unknown/unknown");
-        assert_eq!(html, "https://ghes.corp");
     }
 
     #[test]
-    fn repo_from_repo_url_three_plus_segments_wrong_prefix_falls_back() {
-        // 3+ segments but v[0] != "repos" → must fall back.
-        // Kills && → || mutation: with ||, v.len()>=3 alone would enter the block.
-        let (full, html) = repo_from_repo_url(
-            "https://api.github.com/users/octocat/repos",
-            "https://github.com",
+    fn repo_from_repo_url_three_plus_segments_wrong_prefix_is_rejected() {
+        assert!(
+            repo_from_repo_url(
+                "https://api.github.com/users/octocat/repos",
+                "https://github.com",
+            )
+            .is_none()
         );
-        assert_eq!(full, "unknown/unknown");
-        assert_eq!(html, "https://github.com");
     }
 
     #[test]
-    fn repo_from_repo_url_exactly_two_segments_repos_prefix_falls_back() {
-        // v[0] == "repos" but only 2 segments → must fall back.
-        // Kills && → || mutation: with ||, v[0]=="repos" alone would enter the block.
-        let (full, html) = repo_from_repo_url(
-            "https://api.github.com/repos/owner-only",
-            "https://github.com",
+    fn repo_from_repo_url_exactly_two_segments_repos_prefix_is_rejected() {
+        assert!(
+            repo_from_repo_url(
+                "https://api.github.com/repos/owner-only",
+                "https://github.com",
+            )
+            .is_none()
         );
-        assert_eq!(full, "unknown/unknown");
-        assert_eq!(html, "https://github.com");
     }
 
     #[test]
     fn repo_from_repo_url_trailing_slash_in_html_base() {
-        let (full, html) = repo_from_repo_url(
-            "https://api.github.com/repos/owner/repo",
-            "https://github.com/",
+        assert_eq!(
+            repo_from_repo_url(
+                "https://api.github.com/repos/owner/repo",
+                "https://github.com/",
+            ),
+            Some(("owner/repo".into(), "https://github.com/owner/repo".into()))
         );
-        assert_eq!(full, "owner/repo");
-        assert_eq!(html, "https://github.com/owner/repo");
     }
 
     #[test]
-    fn repo_from_repo_url_extra_path_segments() {
-        // URL with more path segments after owner/repo (e.g. /repos/owner/repo/pulls)
-        let (full, html) = repo_from_repo_url(
-            "https://api.github.com/repos/org/project/pulls",
-            "https://github.com",
+    fn repo_from_repo_url_rejects_a_collection_instead_of_a_repo() {
+        assert!(
+            repo_from_repo_url(
+                "https://api.github.com/repos/org/project/pulls",
+                "https://github.com",
+            )
+            .is_none()
         );
-        assert_eq!(full, "org/project");
-        assert_eq!(html, "https://github.com/org/project");
     }
 
     #[test]
     fn repo_from_repo_url_empty_string() {
-        let (full, html) = repo_from_repo_url("", "https://github.com");
-        assert_eq!(full, "unknown/unknown");
-        assert_eq!(html, "https://github.com");
+        assert!(repo_from_repo_url("", "https://github.com").is_none());
     }
 
     // -- build_pr_query date range formatting --
@@ -3109,7 +3099,10 @@ mod tests {
         assert_eq!(review.id, 99001);
         assert_eq!(review.state, "APPROVED");
         assert!(review.submitted_at.is_some());
-        assert_eq!(review.user.login, "reviewer42");
+        assert_eq!(
+            review.user.as_ref().map(|u| u.login.as_str()),
+            Some("reviewer42")
+        );
     }
 
     #[test]
@@ -3304,7 +3297,14 @@ mod tests {
         ing.cache
             .as_ref()
             .unwrap()
-            .set(&CacheKey::pr_details(&pr_url), &details)
+            .set(
+                &CacheKey::for_api(
+                    &ing.api_base,
+                    ing.token.as_deref(),
+                    &CacheKey::pr_details(&pr_url),
+                ),
+                &details,
+            )
             .unwrap();
 
         let client = Client::new();
@@ -3339,7 +3339,14 @@ mod tests {
         ing.cache
             .as_ref()
             .unwrap()
-            .set(&CacheKey::pr_reviews(&pr_url, 1), &reviews)
+            .set(
+                &CacheKey::for_api(
+                    &ing.api_base,
+                    ing.token.as_deref(),
+                    &CacheKey::pr_reviews(&pr_url, 1),
+                ),
+                &reviews,
+            )
             .unwrap();
         let review_search: SearchResponse<SearchIssueItem> =
             serde_json::from_value(search_payload).unwrap();
@@ -3675,10 +3682,8 @@ mod tests {
             repo in "[a-zA-Z0-9][a-zA-Z0-9_.-]{0,29}",
         ) {
             let api_url = format!("https://api.github.com/repos/{}/{}", owner, repo);
-            let (full, html) = repo_from_repo_url(&api_url, "https://github.com");
-            let expected_prefix = format!("{}/", owner);
-            prop_assert!(full.starts_with(&expected_prefix));
-            prop_assert!(html.starts_with("https://github.com/"));
+            let expected = Some((format!("{owner}/{repo}"), format!("https://github.com/{owner}/{repo}")));
+            prop_assert_eq!(repo_from_repo_url(&api_url, "https://github.com"),expected);
         }
 
         #[test]
