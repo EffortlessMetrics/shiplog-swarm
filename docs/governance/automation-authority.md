@@ -155,9 +155,12 @@ each bot identity to exercise the same reject path, and with an ordinary login
 to exercise the allowed path. Those runs prove actor classification and the
 workflow's fail-closed behavior; they do not prove GitHub branch protection or
 that an unprotected source branch cannot be merged.
-The guard is intentionally repository-gated, so the same workflow can travel
-through the swarm promotion tree without rejecting the swarm's authoritative
-automation. A failed guard is a handoff signal, not a source-side mutation path.
+
+Swarm carries a manual rehearsal with no token permissions. It cannot
+subscribe to PRs. GitHub checks event policy before any job condition, so
+a repository condition alone cannot prevent a startup failure on swarm.
+The promotion overlay retains the source-owned workflow that evaluates real
+PR authors. A failed guard sends remediation back to swarm.
 The source-role automation-authority check validates this guard's static contract;
 branch protection and required-check configuration remain separate GitHub controls.
 

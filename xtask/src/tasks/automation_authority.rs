@@ -450,6 +450,14 @@ fn inspect_workflow(path: &Path, role: RepositoryRole, findings: &mut Vec<String
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let yaml: Yaml = serde_yaml::from_str(&text)
         .with_context(|| format!("parse workflow YAML {}", path.display()))?;
+    if role == RepositoryRole::Swarm && name == SOURCE_GUARD_WORKFLOW {
+        let on = yaml_get(&yaml, "on").and_then(Yaml::as_mapping);
+        if !on.is_some_and(|events| {
+            events.len() == 1 && events.contains_key(Yaml::String("workflow_dispatch".into()))
+        }) {
+            findings.push("swarm copy of the source automation guard must be manual only".into());
+        }
+    }
     let top_permissions = yaml_get(&yaml, "permissions");
     let jobs = yaml_get(&yaml, "jobs")
         .and_then(Yaml::as_mapping)
@@ -701,6 +709,26 @@ mod tests {
             )?;
         }
         ensure!(inspect(dir.path(), RepositoryRole::Source)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn swarm_guard_cannot_subscribe_to_pr_events() -> Result<()> {
+        let dir = fixture(RepositoryRole::Swarm, false)?;
+        let path = dir
+            .path()
+            .join(".github/workflows")
+            .join(SOURCE_GUARD_WORKFLOW);
+        for (events, valid) in [
+            ("{workflow_dispatch: {}}", true),
+            ("{workflow_dispatch: {}, pull_request_target: {}}", false),
+            ("[pull_request_target]", false),
+            ("pull_request", false),
+        ] {
+            fs::write(&path, format!("on: {events}\njobs: {{}}\n"))?;
+            let findings = inspect(dir.path(), RepositoryRole::Swarm)?;
+            ensure!(findings.is_empty() == valid, "{events}: {findings:?}");
+        }
         Ok(())
     }
 
