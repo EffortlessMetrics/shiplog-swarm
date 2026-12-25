@@ -688,6 +688,35 @@ fn final_page_with_a_repeated_row_does_not_request_a_spurious_third_page() {
 }
 
 #[test]
+fn rejected_search_hits_do_not_reserve_unrelated_identities() -> anyhow::Result<()> {
+    for (id, number) in [(1, 2), (2, 1)] {
+        let mut ing = offline_ingestor(date(2025, 6, 1), date(2025, 6, 2));
+        ing.fetch_details = false;
+        let hit = |id: u64, number: u64| {
+            serde_json::json!({
+                "id": id, "number": number, "title": format!("Pull {number}"),
+                "repository_url": format!("{}/repos/team/engine", ing.api_base),
+                "html_url": format!("https://example.com/team/engine/pull/{number}"),
+                "pull_request": {
+                    "url": format!("{}/repos/team/engine/pulls/{number}", ing.api_base),
+                    "merged_at": "2025-06-01T08:00:00Z"
+                },
+                "created_at": "2025-05-01T00:00:00Z"
+            })
+        };
+        cache_search(&ing, PR_QUERY, &[hit(1, 1), hit(id, number), hit(2, 2)]);
+        let output = ing.ingest()?;
+        anyhow::ensure!(
+            output.events.len() == 2,
+            "rejected ({id}, {number}) hid a valid PR"
+        );
+        anyhow::ensure!(output.coverage.completeness == Completeness::Partial);
+        anyhow::ensure!(ing.api_request_counts() == GithubApiRequestCounts::default());
+    }
+    Ok(())
+}
+
+#[test]
 fn distinct_issue_ids_for_a_single_pull_request_do_not_duplicate_work() {
     let mut ing = offline_ingestor(date(2025, 6, 1), date(2025, 6, 2));
     ing.fetch_details = false;

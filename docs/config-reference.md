@@ -291,7 +291,8 @@ Shiplog counts each repository and PR number once per search and ignores
 events outside the reporting window. If a merge timestamp is unavailable,
 a creation date in the window can still appear with unknown state and
 partial coverage. If one pull request is inaccessible or has moved, Shiplog
-keeps the search result and marks coverage partial. A rate limit, rejected
+keeps the search result and any review pages already fetched, marks coverage
+partial and continues with other pull requests. A rate limit, rejected
 credentials, a server request to wait or a spent budget stops collection.
 Check the coverage receipt before treating a gap as inactivity.
 

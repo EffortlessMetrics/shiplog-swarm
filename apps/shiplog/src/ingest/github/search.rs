@@ -36,9 +36,13 @@ impl SearchIdentities {
         let Some(key) = item.pull_key(api_root) else {
             return false;
         };
-        let new_issue = self.issues.insert(item.id);
-        let new_pull = self.pulls.insert(key);
-        new_issue && new_pull
+        // Only retained rows may claim either identity.
+        if self.issues.contains(&item.id) || self.pulls.contains(&key) {
+            return false;
+        }
+        self.issues.insert(item.id);
+        self.pulls.insert(key);
+        true
     }
 }
 

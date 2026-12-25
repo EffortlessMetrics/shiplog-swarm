@@ -1095,10 +1095,12 @@ impl GithubIngestor {
         let mut seen = BTreeSet::new();
         let mut partial = false;
         let url = format!("{pr_api_url}/reviews");
+        // A foreign URL is a configuration error, not a gap in one pull request.
+        validate_api_request(&self.api_base, &build_url_with_params(&url, &[])?)?;
         let mut out = Vec::new();
         let per_page = 100;
         for page in 1..=MAX_PAGES {
-            let page_reviews: Vec<PullRequestReview> = self.get_json_cached(
+            let page_reviews: Vec<PullRequestReview> = match self.get_json_cached(
                 client,
                 &url,
                 &[
@@ -1108,7 +1110,20 @@ impl GithubIngestor {
                 &CacheKey::pr_reviews(pr_api_url, page),
                 GithubApiBucket::Core,
                 GithubApiCachePhase::ReviewPage,
-            )?;
+            ) {
+                Ok(reviews) => reviews,
+                Err(err)
+                    if stops_collection(&err) || err.is::<super::http::ProviderUnreachable>() =>
+                {
+                    return Err(err);
+                }
+                Err(_) => {
+                    // Keep the pages already read. One unavailable pull
+                    // request must not discard the rest of the collection.
+                    partial = true;
+                    break;
+                }
+            };
 
             let n = page_reviews.len();
             let before = out.len();
@@ -2548,6 +2563,60 @@ mod tests {
     }
 
     // -- validate_https_api_base --
+
+    #[test]
+    fn review_page_refusals_preserve_earlier_pages_unless_collection_must_stop() -> Result<()> {
+        use crate::ingest::http::tests::{Server, response};
+        for (status, headers, stops) in [
+            ("301 Moved Permanently", "Location: /moved\r\n", false),
+            ("403 Forbidden", "", false),
+            ("404 Not Found", "", false),
+            ("403 Forbidden", "X-RateLimit-Remaining: 0\r\n", true),
+            ("429 Too Many Requests", "", true),
+            ("401 Unauthorized", "", true),
+        ] {
+            let server = Server::new([response(status, headers, serde_json::json!({}))])?;
+            let mut ing = make_ingestor("user")
+                .with_in_memory_cache()?
+                .with_api_budget(GithubApiBudget {
+                    max_search_requests: Some(0),
+                    max_core_requests: Some(1),
+                });
+            ing.api_base = server.base.clone();
+            let url = ing.api_url("/repos/team/engine/pulls/1");
+            let key = CacheKey::for_api(
+                &ing.api_base,
+                ing.token.as_deref(),
+                &CacheKey::pr_reviews(&url, 1),
+            );
+            let page: Vec<_> = (1..=100)
+                .map(|id| {
+                    serde_json::json!({
+                        "id":id, "state":"COMMENTED", "submitted_at":"2025-01-10T10:00:00Z",
+                        "user":{"login":"user"}
+                    })
+                })
+                .collect();
+            ing.cache
+                .as_ref()
+                .context("missing review page cache")?
+                .set(&key, &page)?;
+            let result = ing.fetch_pr_reviews(&crate::ingest::http::provider_client()?, &url);
+            if stops {
+                anyhow::ensure!(
+                    result.is_err_and(|error| stops_collection(&error)),
+                    "{status}"
+                );
+            } else {
+                let (rows, partial) =
+                    result.with_context(|| format!("page 2 returned {status}"))?;
+                anyhow::ensure!(partial && rows.len() == 100, "{status}");
+            }
+            let requests = server.requests()?;
+            anyhow::ensure!(matches!(requests.as_slice(), [r] if r.contains("page=2")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn dynamic_github_urls_stay_on_the_configured_api_origin_and_path() -> Result<()> {
