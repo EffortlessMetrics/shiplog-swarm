@@ -3271,6 +3271,16 @@ fn run_intake(args: IntakeArgs) -> Result<()> {
     let report = build_intake_report(&result, &out, &args.config, &intake_plan.explanations)?;
     write_intake_report(&result.outputs.out_dir, &report)?;
     write_packet_readiness_section(&result.outputs.packet_md, &report)?;
+    // The engine hashed the packet before intake added readiness and the reports.
+    // Only the internal bundle includes these files.
+    if bundle_profile == BundleProfile::Internal {
+        shiplog::bundle::write_bundle_manifest(
+            &result.outputs.out_dir,
+            &shiplog::ids::RunId(result.run_id.clone()),
+            &bundle_profile,
+        )
+        .context("finalize intake bundle manifest")?;
+    }
     let include_footer_out = intake_footer_should_include_out(args.out.as_ref(), &config_model);
     let include_footer_config = intake_footer_should_include_config(&args.config);
 
@@ -14045,6 +14055,32 @@ struct StrictPublicPacketScan {
     findings: Vec<String>,
 }
 
+fn render_share_packet(
+    profile: &BundleProfile,
+    redactor: &DeterministicRedactor,
+    coverage: &CoverageManifest,
+    events: &[EventEnvelope],
+    workstreams: &WorkstreamsFile,
+) -> Result<String> {
+    let events = redactor
+        .redact_events(events, profile.as_str())
+        .with_context(|| format!("redact events for {profile} profile"))?;
+    let workstreams = redactor
+        .redact_workstreams(workstreams, profile.as_str())
+        .with_context(|| format!("redact workstreams for {profile} profile"))?;
+    let window_label = format!("{}..{}", coverage.window.since, coverage.window.until);
+    cli_packet_renderer()
+        .render_packet_markdown_with_options(
+            &coverage.user,
+            &window_label,
+            &events,
+            &workstreams,
+            coverage,
+            cli_render_options(RenderPacketMode::Packet, None, None, profile),
+        )
+        .with_context(|| format!("render {profile} packet"))
+}
+
 fn strict_public_packet_scan(
     run_dir: &Path,
     coverage: &CoverageManifest,
@@ -14063,31 +14099,15 @@ fn strict_public_packet_scan(
         let redactor = DeterministicRedactor::new(redaction_key.engine_key().as_bytes());
         let cache_path = DeterministicRedactor::cache_path(run_dir);
         let _ = redactor.load_cache(&cache_path);
-        let public_events = redactor
-            .redact_events(events, BundleProfile::Public.as_str())
-            .context("redact events for strict public verification")?;
-        let public_workstreams = redactor
-            .redact_workstreams(workstreams, BundleProfile::Public.as_str())
-            .context("redact workstreams for strict public verification")?;
-        let renderer = cli_packet_renderer();
-        let window_label = format!("{}..{}", coverage.window.since, coverage.window.until);
         (
             "in-memory public render".to_string(),
-            renderer
-                .render_packet_markdown_with_options(
-                    &coverage.user,
-                    &window_label,
-                    &public_events,
-                    &public_workstreams,
-                    coverage,
-                    cli_render_options(
-                        RenderPacketMode::Packet,
-                        None,
-                        None,
-                        &BundleProfile::Public,
-                    ),
-                )
-                .context("render public packet for strict verification")?,
+            render_share_packet(
+                &BundleProfile::Public,
+                &redactor,
+                coverage,
+                events,
+                workstreams,
+            )?,
         )
     };
 
