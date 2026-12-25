@@ -27,6 +27,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use super::automation_authority::{RepositoryRole, pinned_role};
 use crate::policy;
 
 #[derive(Debug, Clone, Copy)]
@@ -378,14 +379,27 @@ pub fn check_workflows(workspace_root: &Path, mode: Mode) -> Result<()> {
         .cloned()
         .unwrap_or_default();
 
-    // Map allowlist entries by path.
+    // Map allowlist entries by path. The ledger is shared by both repositories,
+    // but source-only workflows differ between them, so an entry that names a
+    // `repository_role` replaces the shared entry in that repository only.
     let mut allow_by_path: std::collections::BTreeMap<String, &toml::Table> =
         std::collections::BTreeMap::new();
     for entry in &entries {
         if let Some(t) = entry.as_table()
             && let Some(path) = t.get("path").and_then(|p| p.as_str())
         {
-            allow_by_path.insert(path.to_string(), t);
+            let Some(role) = t.get("repository_role") else {
+                allow_by_path.entry(path.to_string()).or_insert(t);
+                continue;
+            };
+            let role = role
+                .as_str()
+                .context("workflow-allowlist repository_role must be a string")
+                .and_then(RepositoryRole::parse)
+                .with_context(|| format!("workflow-allowlist entry {path:?}"))?;
+            if role == pinned_role(workspace_root)? {
+                allow_by_path.insert(path.to_string(), t);
+            }
         }
     }
 
@@ -927,6 +941,53 @@ created = "2026-05-09"
         let findings = workflow_shell_context_findings(".github/workflows/test.yml", text);
 
         assert!(findings.is_empty());
+    }
+
+    /// Promotion keeps the source copy of a source-only workflow but takes the
+    /// shared ledger, so one ledger has to describe both copies.
+    #[test]
+    fn check_workflows_selects_entry_for_pinned_repository_role() -> Result<()> {
+        let ledger = r#"
+[[entry]]
+path = ".github/workflows/release.yml"
+external_actions = ["actions/cache@v6"]
+
+[[entry]]
+path = ".github/workflows/release.yml"
+repository_role = "source"
+external_actions = ["actions/cache@1111111"]
+"#;
+        let authority = include_str!("../../../policy/automation-authority.toml");
+        for (role, pin, passes) in [
+            ("swarm", "v6", true),
+            ("swarm", "1111111", false),
+            ("source", "1111111", true),
+            ("source", "v6", false),
+        ] {
+            let authority = authority
+                .lines()
+                .map(|line| {
+                    if line.starts_with("repository_role") {
+                        format!("repository_role = \"{role}\"")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let workflow =
+                format!("jobs:\n  build:\n    steps:\n      - uses: actions/cache@{pin}\n");
+            let dir = fixture(&[
+                ("policy/workflow-allowlist.toml", ledger),
+                ("policy/automation-authority.toml", authority.as_str()),
+                (".github/workflows/release.yml", workflow.as_str()),
+            ]);
+            anyhow::ensure!(
+                check_workflows(dir.path(), Mode::BlockingAllowlist).is_ok() == passes,
+                "{role} checkout using actions/cache@{pin} should pass: {passes}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

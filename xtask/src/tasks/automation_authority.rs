@@ -86,13 +86,18 @@ pub fn run(workspace_root: &Path, role: RepositoryRole) -> Result<()> {
     )
 }
 
-pub fn run_pinned(workspace_root: &Path) -> Result<()> {
+/// The repository role this checkout is pinned to.
+pub fn pinned_role(workspace_root: &Path) -> Result<RepositoryRole> {
     let path = workspace_root.join("policy/automation-authority.toml");
     let policy: Policy = toml::from_str(
         &fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?,
     )
     .with_context(|| format!("parse {}", path.display()))?;
-    run(workspace_root, policy.repository_role)
+    Ok(policy.repository_role)
+}
+
+pub fn run_pinned(workspace_root: &Path) -> Result<()> {
+    run(workspace_root, pinned_role(workspace_root)?)
 }
 
 fn ci_bound_role(
