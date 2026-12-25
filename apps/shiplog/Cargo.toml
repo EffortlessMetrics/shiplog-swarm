@@ -43,6 +43,9 @@ zip.workspace = true
 git2 = "0.21"
 mutants.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 anyhow.workspace = true

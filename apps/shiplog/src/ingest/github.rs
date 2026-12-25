@@ -1508,7 +1508,38 @@ struct ReviewUser {
 /// reverse proxy. The bearer-authenticated request path is never
 /// allowed to use cleartext.
 pub fn validate_https_api_base(api_base: &str) -> Result<()> {
+    parse_api_base(api_base).map(|_| ())
+}
+
+/// Parse the exact same host for credential selection and request transport.
+/// The URL standard otherwise recovers a missing authority from a path
+/// (e.g. `https:///api/v3` becomes a request to host `api`).
+pub fn parse_api_base(api_base: &str) -> Result<Url> {
+    let authority = api_base
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        })
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .context("GitHub API base must include an HTTP(S) authority")?;
+    anyhow::ensure!(
+        !authority.is_empty()
+            && !authority.ends_with(':')
+            && !authority.contains('@')
+            && !api_base.contains('\\')
+            && !api_base
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+        "invalid GitHub API base authority"
+    );
     let parsed = Url::parse(api_base).context("parse GitHub API base URL")?;
+    anyhow::ensure!(
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "GitHub API base must not contain credentials, a query or a fragment"
+    );
     let host_str = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("GitHub API base must include a host"))?;
@@ -1534,7 +1565,7 @@ pub fn validate_https_api_base(api_base: &str) -> Result<()> {
             host_str
         );
     }
-    Ok(())
+    Ok(parsed)
 }
 
 #[cfg(test)]

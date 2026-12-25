@@ -2679,6 +2679,14 @@ mod tests {
     fn fixture_git_with_governance_shape(merge_governance: bool) -> Result<GitFixture> {
         let dir = tempfile::tempdir()?;
         git_fixture(dir.path(), &["init", "--initial-branch=base"])?;
+        // Recent Git runs maintenance in the background after a commit.
+        // Its transient objects/maintenance.lock can disappear between the
+        // two snapshots used to prove dry-run isolation. Keep that writer
+        // out of the fixture while still comparing every object-store file.
+        git_fixture(
+            dir.path(),
+            &["config", "--local", "maintenance.auto", "false"],
+        )?;
         git_fixture(dir.path(), &["config", "user.email", "test@example.com"])?;
         git_fixture(dir.path(), &["config", "user.name", "Promotion Test"])?;
         fs::write(dir.path().join("base.txt"), "base\n")?;
@@ -5000,8 +5008,17 @@ merge-old source-parent another-swarm-head
         );
         ensure!(
             before.0 == after.0,
-            "dry run wrote {} new object file(s) into .git/objects",
-            after.0.len().saturating_sub(before.0.len())
+            "dry run changed .git/objects: added {:?}, removed {:?}",
+            after
+                .0
+                .iter()
+                .filter(|path| !before.0.contains(path))
+                .collect::<Vec<_>>(),
+            before
+                .0
+                .iter()
+                .filter(|path| !after.0.contains(path))
+                .collect::<Vec<_>>()
         );
         ensure!(before.1 == after.1, "dry run changed refs");
         ensure!(

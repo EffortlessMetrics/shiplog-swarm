@@ -159,8 +159,16 @@ fn expect_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"\.expect\s*\(\s*"[^"]*"\s*\)"#).expect("static regex"))
 }
 
-fn macro_re(name: &'static str) -> Regex {
-    Regex::new(&format!(r"\b{name}\s*!\s*\(")).expect("static regex")
+// Compile the four fixed macro patterns once per process. Separate
+// matchers preserve one finding per family per line, including mixed lines.
+fn macro_patterns() -> &'static [(&'static str, Regex)] {
+    static PATTERNS: OnceLock<[(&str, Regex); 4]> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        ["panic", "unreachable", "todo", "unimplemented"].map(|name| {
+            let re = Regex::new(&format!(r"\b{name}\s*!\s*\(")).expect("static regex");
+            (name, re)
+        })
+    })
 }
 
 fn scan_workspace(workspace_root: &Path) -> Result<BTreeMap<Identity, usize>> {
@@ -186,7 +194,7 @@ fn scan_workspace(workspace_root: &Path) -> Result<BTreeMap<Identity, usize>> {
 }
 
 fn scan_line(file: &str, line: &str, counts: &mut BTreeMap<Identity, usize>) {
-    let snippet = line.trim().to_string();
+    let snippet = line.trim();
     if unwrap_re().is_match(line) {
         bump(
             counts,
@@ -196,7 +204,7 @@ fn scan_line(file: &str, line: &str, counts: &mut BTreeMap<Identity, usize>) {
                 selector_kind: "method-call",
                 selector_callee: "Option/Result::unwrap",
             },
-            &snippet,
+            snippet,
         );
     }
     if expect_re().is_match(line) {
@@ -208,25 +216,23 @@ fn scan_line(file: &str, line: &str, counts: &mut BTreeMap<Identity, usize>) {
                 selector_kind: "method-call",
                 selector_callee: "Option/Result::expect",
             },
-            &snippet,
+            snippet,
         );
     }
-    for (name, family) in [
-        ("panic", "panic"),
-        ("unreachable", "unreachable"),
-        ("todo", "todo"),
-        ("unimplemented", "unimplemented"),
-    ] {
-        if macro_re(name).is_match(line) {
+    if !line.contains('!') {
+        return;
+    }
+    for (name, re) in macro_patterns() {
+        if re.is_match(line) {
             bump(
                 counts,
                 file,
                 PatternSpec {
-                    family,
+                    family: name,
                     selector_kind: "macro-call",
                     selector_callee: name,
                 },
-                &snippet,
+                snippet,
             );
         }
     }
@@ -470,12 +476,26 @@ mod tests {
 
     #[test]
     fn macro_pattern_matches_panic_family_macros() {
-        assert!(macro_re("panic").is_match("panic!(\"x\")"));
-        assert!(macro_re("unreachable").is_match("    unreachable!();"));
-        assert!(macro_re("todo").is_match("todo!()"));
-        assert!(macro_re("unimplemented").is_match("unimplemented!()"));
-        // Identifier prefix (e.g. fn name) shouldn't match
-        assert!(!macro_re("panic").is_match("fn panicky() {}"));
+        let mut counts = BTreeMap::new();
+        for _ in 0..2 {
+            scan_line(
+                "src/lib.rs",
+                "  panic!(1); panic!(2); unreachable ! (); todo!(); unimplemented!()  ",
+                &mut counts,
+            );
+            scan_line(
+                "src/lib.rs",
+                "notpanic!(); my_todo!(); fn panicky() {}",
+                &mut counts,
+            );
+        }
+        assert_eq!(counts.len(), 4);
+        for (id, count) in counts {
+            assert_eq!(count, 2);
+            assert_eq!(id.family, id.selector_callee);
+            assert_eq!(id.selector_kind, "macro-call");
+            assert_eq!(id.snippet, id.snippet.trim());
+        }
     }
 
     #[test]
