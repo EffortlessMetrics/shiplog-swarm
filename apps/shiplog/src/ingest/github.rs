@@ -538,8 +538,8 @@ impl GithubIngestor {
         let status = resp.status();
         self.record_rate_limit_headers(bucket, resp.headers(), status.as_u16());
 
-        let result = super::http::check_status(&resp, "GitHub")
-            .and_then(|()| super::http::decode_json(resp).context("parse GitHub response"));
+        let result = super::http::check_status(resp, "GitHub")
+            .and_then(|resp| super::http::decode_json(resp).context("parse GitHub response"));
         // Configured pacing must not consume the response body deadline.
         self.throttle();
         result
@@ -862,12 +862,7 @@ impl GithubIngestor {
                         partial = true;
                         None
                     }
-                    Err(err)
-                        if is_github_budget_exhausted(&err)
-                            || err.is::<super::http::ProviderStop>() =>
-                    {
-                        return Err(err);
-                    }
+                    Err(err) if stops_collection(&err) => return Err(err),
                     Err(_) => {
                         partial = true;
                         None
@@ -1263,6 +1258,14 @@ fn repo_from_repo_url(repo_api_url: &str, html_base: &str) -> Option<(String, St
 fn is_github_budget_exhausted(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.is::<GithubApiBudgetExhausted>())
+}
+
+/// Whether an error on one pull request must end the whole collection.
+fn stops_collection(err: &anyhow::Error) -> bool {
+    is_github_budget_exhausted(err)
+        || err
+            .downcast_ref::<super::http::ProviderRefusal>()
+            .is_some_and(|refusal| refusal.stops_collection)
 }
 
 /// GitHub search response envelope.

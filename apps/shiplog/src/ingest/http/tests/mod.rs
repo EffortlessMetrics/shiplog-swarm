@@ -112,18 +112,33 @@ fn redirects_cannot_spend_another_request_or_leave_the_api_root() -> Result<()> 
 }
 
 #[test]
-fn details_stop_on_rate_limits_and_sanitize_headers_but_allow_missing_prs() -> Result<()> {
+fn detail_refusals_are_local_but_limits_and_bad_credentials_stop_collection() -> Result<()> {
     use crate::cache::CacheKey;
     use crate::ingest::github::{GithubApiBudget, GithubIngestor};
     use crate::ports::Ingestor;
     use crate::schema::coverage::Completeness;
-    for (status, signal) in [
-        ("429 Too Many Requests", "Retry-After: 60\r\n"),
-        ("403 Forbidden", "Retry-After: 60\r\n"),
-        ("403 Forbidden", "X-RateLimit-Remaining: 0\r\n"),
-        ("404 Not Found", ""),
+    for (status, signal, stop_reason) in [
+        (
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            Some("rate limit"),
+        ),
+        ("403 Forbidden", "Retry-After: 60\r\n", Some("rate limit")),
+        (
+            "403 Forbidden",
+            "X-RateLimit-Remaining: 0\r\n",
+            Some("rate limit"),
+        ),
+        ("401 Unauthorized", "", Some("authentication failed")),
+        (
+            "503 Service Unavailable",
+            "Retry-After: 60\r\n",
+            Some("temporarily unavailable"),
+        ),
+        ("404 Not Found", "", None),
+        ("403 Forbidden", "", None),
+        ("302 Found", "Location: /renamed\r\n", None),
     ] {
-        let missing = status.starts_with("404");
         let headers =
             format!("X-RateLimit-Resource: private-marker\r\nX-RateLimit-Limit: 1000\r\n{signal}");
         let server = Server::new([response(
@@ -139,7 +154,7 @@ fn details_stop_on_rate_limits_and_sanitize_headers_but_allow_missing_prs() -> R
                     max_core_requests: Some(1),
                 });
         github.api_base = server.base.clone();
-        let count = if missing { 1 } else { 2 };
+        let count = if stop_reason.is_some() { 2 } else { 1 };
         let query = "is:pr is:merged author:me merged:2025-06-01..2025-06-01";
         for size in [1, 100] {
             let rows: Vec<_> = (1..=count.min(size))
@@ -167,25 +182,31 @@ fn details_stop_on_rate_limits_and_sanitize_headers_but_allow_missing_prs() -> R
                 )?;
         }
         let result = github.ingest();
-        if missing {
-            let output = result?;
-            assert_eq!(output.events.len(), 1);
-            assert_eq!(output.coverage.completeness, Completeness::Partial);
-        } else {
-            let err = result.expect_err("stop on the first provider limit");
-            assert!(format!("{err:#}").contains("rate limit"), "{err:#}");
-            assert!(!format!("{err:#}").contains("private-marker"));
-            let events = github.secondary_limit_events();
-            assert_eq!(events.len(), 1);
-            assert_eq!(events[0].resource, "core");
-            if signal.contains("Remaining") {
-                let snapshots = github.rate_limit_snapshots();
-                assert_eq!(snapshots.len(), 1);
-                assert_eq!(snapshots[0].resource, "core");
+        if let Some(reason) = stop_reason {
+            let err = result
+                .err()
+                .context("collection should stop on the first provider refusal")?;
+            anyhow::ensure!(format!("{err:#}").contains(reason), "{status}: {err:#}");
+            anyhow::ensure!(!format!("{err:#}").contains("private-marker"));
+            if reason == "rate limit" {
+                let events = github.secondary_limit_events();
+                anyhow::ensure!(matches!(events.as_slice(), [event] if event.resource == "core"));
+                if signal.contains("Remaining") {
+                    let snapshots = github.rate_limit_snapshots();
+                    anyhow::ensure!(
+                        matches!(snapshots.as_slice(), [snapshot] if snapshot.resource == "core")
+                    );
+                }
             }
+        } else {
+            let output =
+                result.with_context(|| format!("{status} should affect only that pull request"))?;
+            anyhow::ensure!(output.events.len() == 1);
+            anyhow::ensure!(output.coverage.completeness == Completeness::Partial);
+            anyhow::ensure!(!format!("{:?}", output.coverage).contains("private-marker"));
         }
-        assert_eq!(github.api_request_counts().core, 1);
-        assert_eq!(server.requests()?.len(), 1);
+        anyhow::ensure!(github.api_request_counts().core == 1);
+        anyhow::ensure!(server.requests()?.len() == 1);
     }
     Ok(())
 }
@@ -301,7 +322,7 @@ fn rejects_oversized_declared_body_and_classifies_retry_after_without_the_body()
     let error = super::decode_json::<serde_json::Value>(client.get(&server.base).send()?)
         .expect_err("declared size exceeds cap");
     assert!(error.to_string().contains("exceeds"));
-    let error = super::check_status(&client.get(&server.base).send()?, "GitHub")
+    let error = super::check_status(client.get(&server.base).send()?, "GitHub")
         .expect_err("request was limited");
     assert!(error.to_string().contains("rate limit"));
     assert!(!format!("{error:#}").contains("private"));

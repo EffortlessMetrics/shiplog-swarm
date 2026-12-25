@@ -290,8 +290,9 @@ result, changed count or incomplete response can leave a window partial.
 Shiplog counts each repository and PR number once per search and ignores
 events outside the reporting window. If a merge timestamp is unavailable,
 a creation date in the window can still appear with unknown state and
-partial coverage. A rate limit during detail collection stops the harvest
-so activity can checkpoint instead of marking the window complete.
+partial coverage. If one pull request is inaccessible or has moved, Shiplog
+keeps the search result and marks coverage partial. A rate limit, rejected
+credentials, a server request to wait or a spent budget stops collection.
 Check the coverage receipt before treating a gap as inactivity.
 
 ### GitHub Activity Harvest

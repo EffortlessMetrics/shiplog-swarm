@@ -48,60 +48,100 @@ fn send_with_timeout(
         } else {
             "request failed"
         };
-        anyhow::anyhow!("{provider} {reason}")
+        ProviderUnreachable(format!("{provider} {reason}")).into()
     })
 }
 
-/// Errors that must interrupt even optional detail enrichment. Use a typed
-/// signal so callers never have to parse a user-facing diagnostic.
+/// The provider gave no complete answer: the connection failed, timed out or
+/// dropped. This concerns the provider or the network, not one resource.
 #[derive(Debug)]
-pub(super) struct ProviderStop {
-    provider: &'static str,
-    reason: &'static str,
-    status: reqwest::StatusCode,
-}
+pub(super) struct ProviderUnreachable(String);
 
-impl std::fmt::Display for ProviderStop {
+impl std::fmt::Display for ProviderUnreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {} ({})", self.provider, self.reason, self.status)
+        f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for ProviderStop {}
+impl std::error::Error for ProviderUnreachable {}
 
-/// Provider and proxy error bodies may echo credentials. Use only the
-/// status and the presence of documented rate-limit signals.
-pub fn check_status(response: &Response, provider: &'static str) -> Result<()> {
+/// A definite answer that the provider will not serve a request. Use a typed
+/// signal so callers never have to parse a user-facing diagnostic. A plain
+/// server error is not a refusal because a retry may succeed.
+#[derive(Debug)]
+pub(super) struct ProviderRefusal {
+    message: String,
+    /// Every later request would be refused too, so collection must stop even
+    /// during optional detail enrichment. Otherwise only this resource is lost.
+    pub(super) stops_collection: bool,
+}
+
+impl std::fmt::Display for ProviderRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderRefusal {}
+
+/// Return a successful response, or classify the failure. Provider and proxy
+/// error bodies may echo credentials, so diagnostics use only the status and
+/// the presence of documented rate-limit signals.
+pub fn check_status(response: Response, provider: &'static str) -> Result<Response> {
     let status = response.status();
     if status.is_success() {
-        return Ok(());
+        return Ok(response);
     }
     let headers = response.headers();
+    let retry_after = headers.contains_key("retry-after");
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|n| n == "0");
     let limited = status.as_u16() == 429
         || (status.as_u16() == 403
-            && (headers.contains_key("retry-after")
-                || headers
-                    .get("x-ratelimit-remaining")
-                    .is_some_and(|n| n == "0")));
-    let reason = if limited {
-        "API rate limit exceeded"
+            && (retry_after || exhausted || body_reports_rate_limit(response)));
+    let (message, stops_collection) = if limited {
+        (
+            format!(
+                "{provider} API rate limit exceeded ({status}); wait for the limit to reset, then \
+                 rerun with a larger throttle (`--throttle-ms`, or `throttle_ms` in shiplog.toml). \
+                 Responses already in the cache are reused"
+            ),
+            true,
+        )
     } else if status.as_u16() == 401 {
-        "authentication failed"
+        (format!("{provider} authentication failed ({status})"), true)
     } else if status.as_u16() == 403 {
-        "access forbidden"
+        // One organization can refuse a token that works everywhere else.
+        (format!("{provider} access forbidden ({status})"), false)
     } else if status.is_redirection() {
-        "API redirect refused"
-    } else if status.is_server_error() && headers.contains_key("retry-after") {
-        "API temporarily unavailable"
+        // A renamed repository redirects only its own requests.
+        (format!("{provider} API redirect refused ({status})"), false)
+    } else if status.is_server_error() && retry_after {
+        (
+            format!("{provider} API temporarily unavailable ({status})"),
+            true,
+        )
+    } else if status.is_client_error() {
+        (format!("{provider} API error {status}"), false)
     } else {
         anyhow::bail!("{provider} API error {status}")
     };
-    Err(ProviderStop {
-        provider,
-        reason,
-        status,
+    Err(ProviderRefusal {
+        message,
+        stops_collection,
     }
     .into())
+}
+
+/// GitHub may send a secondary rate limit as a 403 whose only signal is the
+/// message. Older Enterprise versions call it abuse detection. Inspect a bounded prefix and never copy it into a diagnostic.
+fn body_reports_rate_limit(response: Response) -> bool {
+    let mut body = Vec::new();
+    // A body that cannot be read gives no evidence of a limit.
+    let _ = response.take(64 * 1024).read_to_end(&mut body);
+    let body = String::from_utf8_lossy(&body).to_ascii_lowercase();
+    body.contains("rate limit") || body.contains("abuse detection")
 }
 
 // Bound each decoded JSON page independently, including chunked bodies.
@@ -129,7 +169,7 @@ fn decode_page<T: DeserializeOwned>(body: impl Read, limit: u64) -> Result<T> {
     );
     parsed.map_err(|error| {
         if error.is_io() {
-            anyhow::anyhow!("failed to read provider response")
+            ProviderUnreachable("failed to read provider response".into()).into()
         } else {
             anyhow::anyhow!(
                 "invalid provider JSON at line {}, column {}",
