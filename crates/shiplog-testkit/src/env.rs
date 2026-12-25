@@ -30,10 +30,16 @@ pub const AMBIENT_CREDENTIAL_ENV_VARS: &[&str] = &[
 /// working directory and never created, so `gh` finds no logged-in account.
 const EMPTY_GH_CONFIG_DIR: &str = ".shiplog-test-gh-config";
 
+/// Replaces `gh` in Windows debug builds of shiplog. No such command exists,
+/// so every call fails as it does when `gh` is signed out.
+const SIGNED_OUT_GH_COMMAND: &str = "shiplog-test-signed-out-gh";
+
 /// Remove every ambient provider credential from `command`.
 ///
 /// shiplog falls back to a logged-in `gh` CLI, so clearing variables alone
-/// would let a test query GitHub as the developer running it.
+/// would let a test query GitHub as the developer running it. An empty
+/// `GH_CONFIG_DIR` is not enough: `gh auth token` can still read the system
+/// credential store, which shiplog asks when `gh auth status` times out.
 ///
 /// Call this while building the command. A later `.env(key, value)` still
 /// wins, so a test that needs a specific credential sets it as usual.
@@ -44,6 +50,7 @@ pub fn clear_ambient_credentials(
         command.env_remove(key);
     }
     command.env("GH_CONFIG_DIR", EMPTY_GH_CONFIG_DIR);
+    command.env("SHIPLOG_TEST_GH_COMMAND", SIGNED_OUT_GH_COMMAND);
     command
 }
 
@@ -68,6 +75,13 @@ mod tests {
             command.get_envs().any(|(key, value)| key == "GH_CONFIG_DIR"
                 && value == Some(EMPTY_GH_CONFIG_DIR.as_ref())),
             "gh must not see the developer's own configuration"
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "SHIPLOG_TEST_GH_COMMAND"
+                    && value == Some(SIGNED_OUT_GH_COMMAND.as_ref())),
+            "the real gh must not run"
         );
     }
 
