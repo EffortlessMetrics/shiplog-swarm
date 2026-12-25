@@ -26,8 +26,7 @@ pub const AMBIENT_CREDENTIAL_ENV_VARS: &[&str] = &[
     "SHIPLOG_LLM_API_KEY",
 ];
 
-/// `gh` configuration directory for test commands: relative to the command's
-/// working directory and never created, so `gh` finds no logged-in account.
+/// Keep test commands away from the developer's normal `gh` configuration.
 const EMPTY_GH_CONFIG_DIR: &str = ".shiplog-test-gh-config";
 
 /// Replaces `gh` in Windows debug builds of shiplog. No such command exists,
@@ -51,43 +50,79 @@ pub fn clear_ambient_credentials(
     }
     command.env("GH_CONFIG_DIR", EMPTY_GH_CONFIG_DIR);
     command.env("SHIPLOG_TEST_GH_COMMAND", SIGNED_OUT_GH_COMMAND);
+    // Only Windows debug builds use the scripted helper. Point the normal
+    // command search at a non-directory for Shiplog itself. An empty PATH
+    // can search the working directory. Installer shells still need tools.
+    if std::path::Path::new(command.get_program()).file_stem() == Some("shiplog".as_ref()) {
+        command.env("PATH", if cfg!(windows) { "NUL" } else { "/dev/null" });
+    }
     command
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Result, ensure};
+    use std::process::Command;
 
     /// `GH_TOKEN` is the one that regressed: shiplog prefers it over
     /// `GITHUB_TOKEN`, so leaving it ambient silently overrode what tests set.
     #[test]
-    fn covers_both_github_token_variables() {
-        assert!(AMBIENT_CREDENTIAL_ENV_VARS.contains(&"GH_TOKEN"));
-        assert!(AMBIENT_CREDENTIAL_ENV_VARS.contains(&"GITHUB_TOKEN"));
+    fn covers_both_github_token_variables() -> Result<()> {
+        for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
+            ensure!(AMBIENT_CREDENTIAL_ENV_VARS.contains(&key), "missing {key}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn clearing_hides_a_logged_in_gh_account() {
-        let mut command = std::process::Command::new(env!("CARGO"));
-        clear_ambient_credentials(&mut command);
-
-        assert!(
-            command.get_envs().any(|(key, value)| key == "GH_CONFIG_DIR"
-                && value == Some(EMPTY_GH_CONFIG_DIR.as_ref())),
-            "gh must not see the developer's own configuration"
-        );
-        assert!(
-            command
-                .get_envs()
-                .any(|(key, value)| key == "SHIPLOG_TEST_GH_COMMAND"
-                    && value == Some(SIGNED_OUT_GH_COMMAND.as_ref())),
-            "the real gh must not run"
-        );
+    fn clearing_hides_a_logged_in_gh_account() -> Result<()> {
+        for binary in ["shiplog", "shiplog.exe"] {
+            let mut command = Command::new(binary);
+            command.env("PATH", "developer-bin");
+            clear_ambient_credentials(&mut command);
+            for (name, expected) in [
+                ("GH_CONFIG_DIR", EMPTY_GH_CONFIG_DIR),
+                ("SHIPLOG_TEST_GH_COMMAND", SIGNED_OUT_GH_COMMAND),
+                ("PATH", if cfg!(windows) { "NUL" } else { "/dev/null" }),
+            ] {
+                ensure!(
+                    command
+                        .get_envs()
+                        .any(|(key, value)| key == name && value == Some(expected.as_ref())),
+                    "{binary} must isolate {name}"
+                );
+            }
+            command.env("PATH", "fixture-bin");
+            ensure!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == "PATH" && value == Some("fixture-bin".as_ref())),
+                "tests must be able to supply their own gh"
+            );
+        }
+        Ok(())
     }
 
     #[test]
-    fn clearing_beats_an_exported_credential_and_yields_to_an_explicit_one() {
-        let mut command = std::process::Command::new(env!("CARGO"));
+    fn shell_fixtures_keep_their_tools() -> Result<()> {
+        for program in ["bash", "powershell"] {
+            let mut command = Command::new(program);
+            command.env("PATH", "installer-tools");
+            clear_ambient_credentials(&mut command);
+            ensure!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == "PATH" && value == Some("installer-tools".as_ref())),
+                "{program} must still find installer tools"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_beats_an_exported_credential_and_yields_to_an_explicit_one() -> Result<()> {
+        let mut command = Command::new("shiplog");
         command.env("GH_TOKEN", "ambient");
         clear_ambient_credentials(&mut command);
         command.env("GITHUB_TOKEN", "chosen-by-the-test");
@@ -96,15 +131,14 @@ mod tests {
         let gh_token = envs.iter().find(|(key, _)| *key == "GH_TOKEN");
         let github_token = envs.iter().find(|(key, _)| *key == "GITHUB_TOKEN");
 
-        assert_eq!(
-            gh_token.map(|(_, value)| *value),
-            Some(None),
+        ensure!(
+            gh_token.map(|(_, value)| *value) == Some(None),
             "an ambient GH_TOKEN must be removed, not carried through"
         );
-        assert_eq!(
-            github_token.and_then(|(_, value)| *value),
-            Some("chosen-by-the-test".as_ref()),
+        ensure!(
+            github_token.and_then(|(_, value)| *value) == Some("chosen-by-the-test".as_ref()),
             "a credential set after clearing must survive"
         );
+        Ok(())
     }
 }
